@@ -12,7 +12,13 @@ Works on **vertex-displaced shaders** (water waves, scrolling terrain, foliage, 
   <img src="demo/preview.gif" alt="GodotProximitySensor 6x6 multi-ray grid scanning scrolling vertex-displaced terrain">
 </p>
 <p align="center">
-  <em>A single <code>ProximitySensor</code> casting an 8×8 tiled ray grid over a scrolling vertex-displaced terrain shader (zero manual colliders) and generating a live <strong>Collision Blanket</strong> underneath a rolling <code>RigidBody3D</code> ball.</em>
+  <em>A single <code>ProximitySensor</code> casting an 8×8 tiled ray grid over a scrolling vertex-displaced terrain shader</em>
+</p>
+<p align="center">
+<img alt="endless_terrain_rolling_ball" src="https://github.com/user-attachments/assets/151e8842-6234-41ef-a96d-9250fb425535" />
+</p>
+<p align="center">
+  <em>A single <code>ProximitySensor</code> casting an 3×3 tiled ray grid over a endless vertex-displaced terrain shader (zero manual colliders) and generating a live <strong>Collision Blanket</strong> underneath a rolling <code>RigidBody3D</code> ball.</em>
 </p>
 
 https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
