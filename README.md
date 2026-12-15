@@ -1,3 +1,7 @@
+
+
+
+
 # GodotProximitySensor
 
 A GPU-based 3D proximity & multi-ray sensor addon for **Godot 4** that measures **collision points**, **surface normals**, **distances**, and **surface colors** directly from rendered geometry—with **no physics colliders required**.
@@ -7,6 +11,8 @@ Works on **vertex-displaced shaders** (water waves, scrolling terrain, foliage, 
 <p align="center">
   <img src="demo/preview.gif" alt="GodotProximitySensor 6x6 multi-ray grid scanning scrolling vertex-displaced terrain">
 </p>
+
+https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
 
 <p align="center">
   <em>A single <code>ProximitySensor</code> casting a 6×6 tiled ray grid over a scrolling vertex-displaced terrain shader (zero physics colliders). Each pointer arrow aligns to the surface normal and matches the sampled terrain color.</em>
