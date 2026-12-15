@@ -1,0 +1,60 @@
+[gd_scene load_steps=8 format=3]
+
+[ext_resource type="Script" path="res://addons/proximity_sensor/script.gd" id="1_sensor"]
+[ext_resource type="Shader" path="res://demo/scrolling_terrain.gdshader" id="2_terrain_shader"]
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_demo"]
+sky_horizon_color = Color(0.62, 0.68, 0.76, 1)
+ground_horizon_color = Color(0.28, 0.31, 0.35, 1)
+
+[sub_resource type="Sky" id="Sky_demo"]
+sky_material = SubResource("ProceduralSkyMaterial_demo")
+
+[sub_resource type="Environment" id="Environment_demo"]
+background_mode = 2
+sky = SubResource("Sky_demo")
+tonemap_mode = 2
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_terrain"]
+render_priority = 0
+shader = ExtResource("2_terrain_shader")
+shader_parameter/scroll_speed = Vector2(0.35, 0.2)
+shader_parameter/noise_scale = 0.75
+shader_parameter/height_scale = 1.25
+shader_parameter/normal_eps = 0.05
+shader_parameter/color_water = Color(0.1, 0.42, 0.78, 1)
+shader_parameter/color_sand = Color(0.84, 0.76, 0.52, 1)
+shader_parameter/color_grass = Color(0.2, 0.62, 0.24, 1)
+shader_parameter/color_rock = Color(0.46, 0.38, 0.32, 1)
+shader_parameter/color_snow = Color(0.94, 0.96, 0.98, 1)
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_terrain"]
+material = SubResource("ShaderMaterial_terrain")
+size = Vector2(4, 4)
+subdivide_width = 64
+subdivide_depth = 64
+
+[node name="TerrainDemo" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_demo")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.866025, -0.353553, 0.353553, 0, 0.707107, 0.707107, -0.5, -0.612372, 0.612372, 0, 4, 0)
+shadow_enabled = true
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(0.857493, -0.25849, 0.444847, 0, 0.864526, 0.502588, -0.514496, -0.430966, 0.741325, 1.65, 1.75, 2.75)
+
+[node name="ScrollingTerrain" type="MeshInstance3D" parent="."]
+mesh = SubResource("PlaneMesh_terrain")
+
+[node name="ProximitySensor" type="Node3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.35, 0)
+script = ExtResource("1_sensor")
+target_position = Vector3(0, -2.4, 0)
+grid_size = Vector2i(6, 6)
+sensor_size = 2.8
+Visualize = 0
+Visualization_Thickness = 220.0
+pointer_use_hit_color = true

@@ -1,358 +1,1144 @@
 @tool
+@icon("icon.svg")
 class_name ProximitySensor
 extends Node3D
-@export var enabled:bool = true
-@export var target_position:Vector3 = Vector3(0,-1,0):
-	set(a):
-		target_position=a
-		if !_is_ready:
-			await ready
-		
-		var from= global_transform.origin
-		var to = global_basis*a
-		
-		var dist = Vector3.ZERO.distance_to(a)
-		_camera_far=dist
-		_camera_3d.far=dist
-		_look(_camera_3d,from+to)
-@export_flags_3d_render var cull_mask:int = 1:
-	set(a):
-		if a > 524287 && await _check_vis():
-			a -= 524288#layer 20 for visualization
-		cull_mask=a
-		if !_is_ready:
-			await ready
-		_camera_3d.cull_mask=a
-@export_group("Debug Visualizer")
-const VISUALIZE_ALWAYS:int = 0
-const VISUALIZE_EDITOR_AND_DEBUG:int = 1
-const VISUALIZE_EDITOR:int = 2
-const VISUALIZE_DISABLED:int=3
-@export_enum("Always","Editor&Debug(Visible Collision Shapes)","Editor","Disabled") var Visualize:int=VISUALIZE_EDITOR_AND_DEBUG:
-	set(a):
-		Visualize = a
-		if !_is_ready:
-			await ready
-		if await _check_vis(a):
-			if !_is_vis:
-				_setup_visualization()
-		else:
+## GPU-based 3D proximity/ray sensor that estimates collision point, surface normal,
+## and surface color from rendered geometry (including vertex-displaced shaders).
+##
+## Supports single-ray (1x1) and tiled multi-ray grids (WxH, orthogonal or perspective)
+## from a single camera/SubViewport in one GPU render pass. Uses a zero-stall
+## RenderingDevice compute CompositorEffect with async readback on Forward+ and
+## Forward Mobile (Godot 4.3–4.8+), with an automatic Compatibility (OpenGL) fallback.
+
+signal collision_updated(
+	collision_point: Vector3,
+	collision_normal: Vector3,
+	collision_color: Color,
+	distance: float,
+	colliding: bool
+)
+signal grid_updated
+signal _readback_completed
+
+enum ProjectionMode {
+	## Parallel rays arranged in a rectangular grid of width/height `sensor_size`.
+	ORTHOGONAL = 0,
+	## Diverging rays fanning out from the sensor origin across `fov` degrees (LiDAR / depth frustum).
+	PERSPECTIVE = 1,
+}
+
+enum NormalSource {
+	## Uses Forward+ normal_roughness buffer when available, falling back to depth reconstruction on Mobile/Compatibility.
+	AUTO = 0,
+	## Always reconstructs geometric normals from the 3x3 depth neighborhood (ideal for vertex-displaced shaders without custom normals).
+	DEPTH_RECONSTRUCTED = 1,
+}
+
+const COLLISION_POINT_ID: int = 0
+const COLLISION_NORMAL_ID: int = 1
+const COLLISION_COLOR_ID: int = 2
+const DISTANCE_ID: int = 3
+
+const VISUALIZE_ALWAYS: int = 0
+const VISUALIZE_EDITOR_AND_DEBUG: int = 1
+const VISUALIZE_EDITOR: int = 2
+const VISUALIZE_DISABLED: int = 3
+
+const _CAMERA_NEAR: float = 0.005
+const _MIN_TARGET_LENGTH: float = 0.0001
+const _MAX_GRID_DIM: int = 64
+const _TILE_SIZE: int = 3
+
+const _OVERLAY_SHADER: Shader = preload("overlay.gdshader")
+const _CONE_OUTLINE_SHADER_CODE: String = """shader_type spatial;
+render_mode unshaded, cull_front, shadows_disabled, fog_disabled;
+uniform float outline_width = 0.002;
+void vertex() {
+	vec3 dir = length(VERTEX) > 1e-6 ? normalize(VERTEX) : NORMAL;
+	VERTEX += dir * outline_width;
+}
+void fragment() {
+	ALBEDO = vec3(0.0);
+}
+"""
+
+# Shared lightweight resources across all ProximitySensor instances.
+static var _shared_environment: Environment
+static var _shared_vis_material: StandardMaterial3D
+static var _shared_cone_outline_shader: Shader
+static var _shared_compat_quad: QuadMesh
+
+@export var enabled: bool = true:
+	set(value):
+		enabled = value
+		if is_node_ready():
+			_apply_enabled_state()
+
+@export var target_position: Vector3 = Vector3(0.0, -1.0, 0.0):
+	set(value):
+		target_position = value
+		if is_node_ready():
+			_sync_camera_transform()
 			if _is_vis:
-				_disable_visualization()
-		cull_mask=cull_mask
-@export_range(10.,150.) var Visualization_Thickness:float=100.:
-	set(a):
-		Visualization_Thickness=a
-		if !_is_ready:
-			pass
-		if await _check_vis()&&_is_vis:
-			_disable_visualization()
-			_setup_visualization()
-@export_color_no_alpha var ray_color:Color=Color(0, 0.6484, 1):
-	set(a):
-		ray_color=a
-		if !_is_ready:
-			await ready
-		_ray_mat.set_shader_parameter("color",a)
-@export_color_no_alpha var ray_hit_color:Color=Color(0.9569, 0.2353, 0.302)
-@export_color_no_alpha var pointer_color:Color=Color(0.6,0.5,0.9):
-	set(a):
-		pointer_color=a
-		if !_is_ready:
-			await ready
-		_pointer_mat.set_shader_parameter("color",a)
-@onready var _camera_far:float=Vector3.ZERO.distance_to(target_position)
-@onready var _overlay_gdshader:Shader=preload("overlay.gdshader")
-@onready var _overlay_material:ShaderMaterial
-@onready var _cam_overlay_shader:Shader
-@onready var _sub_viewport: SubViewport
-@onready var _camera_3d: Camera3D
-const _camera_near:float = 0.005
+				_update_visualization()
 
-func _setup_subviewport_camera_overlay():
-	_overlay_material=ShaderMaterial.new()
-	_overlay_material.shader=_overlay_gdshader
-	_sub_viewport=SubViewport.new()
-	_sub_viewport.size=Vector2(3,3)
-	_sub_viewport.render_target_update_mode= SubViewport.UPDATE_ONCE
-	_sub_viewport.render_target_clear_mode = SubViewport.CLEAR_MODE_NEVER
-	_sub_viewport.handle_input_locally=false
-	_sub_viewport.debug_draw=Viewport.DEBUG_DRAW_UNSHADED
-	
-	_sub_viewport.positional_shadow_atlas_size=0
-	_sub_viewport.positional_shadow_atlas_quad_0=Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
-	_sub_viewport.positional_shadow_atlas_quad_1=Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
-	_sub_viewport.positional_shadow_atlas_quad_2=Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
-	_sub_viewport.positional_shadow_atlas_quad_3=Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
-	_sub_viewport.use_occlusion_culling=true
-	add_child(_sub_viewport)
-	
-	var env: Environment=Environment.new()
-	_camera_3d=Camera3D.new()
-	_camera_3d.projection=Camera3D.PROJECTION_ORTHOGONAL
-	_camera_3d.size=0.005
-	_camera_3d.near=_camera_near
-	_camera_3d.environment=env
+@export_flags_3d_render var cull_mask: int = 1:
+	set(value):
+		cull_mask = value
+		if is_node_ready():
+			_update_camera_cull_mask()
+
+@export_group("Multi-Ray Grid")
+## Number of tiled rays (columns x rows) cast simultaneously from a single camera.
+## Use (1, 1) for a single ray, (16, 1) for a 2D scanline, or (8, 8) for a 64-ray grid.
+@export var grid_size: Vector2i = Vector2i.ONE:
+	set(value):
+		var clamped := Vector2i(clampi(value.x, 1, _MAX_GRID_DIM), clampi(value.y, 1, _MAX_GRID_DIM))
+		if grid_size == clamped and _arrays_initialized:
+			return
+		grid_size = clamped
+		_resize_result_arrays()
+		if is_node_ready():
+			_update_viewport_and_projection()
+			if _is_vis:
+				_resize_visualization_multimeshes()
+				_update_visualization()
+
+@export var projection_mode: ProjectionMode = ProjectionMode.ORTHOGONAL:
+	set(value):
+		projection_mode = value
+		if is_node_ready():
+			_update_viewport_and_projection()
+			_sync_camera_transform()
+			if _is_vis:
+				_update_visualization()
+
+## Width/height of the orthogonal ray footprint in meters (primary axis when grid_size is non-square).
+## Keep small (e.g. 0.005) for a 1x1 single ray; increase (e.g. 2.0) for multi-ray parallel grids.
+@export_range(0.0005, 100.0, 0.005, "or_greater", "suffix:m") var sensor_size: float = 0.005:
+	set(value):
+		sensor_size = maxf(value, 0.0005)
+		if is_node_ready():
+			_update_viewport_and_projection()
+			if _is_vis:
+				_update_visualization()
+
+## Field of view in degrees when projection_mode is PERSPECTIVE.
+@export_range(1.0, 170.0, 0.5, "suffix:°") var fov: float = 60.0:
+	set(value):
+		fov = clampf(value, 1.0, 170.0)
+		if is_node_ready():
+			_update_viewport_and_projection()
+			if _is_vis:
+				_update_visualization()
+
+@export_group("Sensor Options")
+@export var normal_source: NormalSource = NormalSource.AUTO:
+	set(value):
+		normal_source = value
+		if _compositor_effect != null:
+			_compositor_effect.force_depth_normal = (normal_source == NormalSource.DEPTH_RECONSTRUCTED)
+
+@export_range(0.0, 10.0, 0.001, "or_greater", "suffix:s") var update_interval: float = 0.0:
+	set(value):
+		update_interval = maxf(value, 0.0)
+
+@export var async_readback: bool = true:
+	set(value):
+		async_readback = value
+		if _compositor_effect != null:
+			_compositor_effect.async_readback = async_readback
+
+@export var unshaded_capture: bool = true:
+	set(value):
+		unshaded_capture = value
+		if _sub_viewport != null:
+			_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
+
+@export_group("Debug Visualizer")
+@export_enum("Always", "Editor&Debug(Visible Collision Shapes)", "Editor", "Disabled") var Visualize: int = VISUALIZE_EDITOR_AND_DEBUG:
+	set(value):
+		Visualize = value
+		if is_node_ready():
+			_refresh_visualization_state()
+
+@export_range(10.0, 500.0, 1.0, "or_greater") var Visualization_Thickness: float = 100.0:
+	set(value):
+		Visualization_Thickness = maxf(value, 1.0)
+		if is_node_ready() and _is_vis:
+			_update_visualization_thickness()
+			_update_visualization()
+
+@export var show_normal_arrows: bool = true:
+	set(value):
+		show_normal_arrows = value
+		if is_node_ready() and _is_vis:
+			_update_visualization()
+
+## When enabled, pointer arrows and hit spheres match the detected collision color (with a black outline for contrast).
+@export var pointer_use_hit_color: bool = true:
+	set(value):
+		pointer_use_hit_color = value
+		if is_node_ready() and _is_vis:
+			_update_visualization()
+
+@export_range(1, 20) var visualization_layer: int = 20:
+	set(value):
+		visualization_layer = clampi(value, 1, 20)
+		if is_node_ready():
+			_update_visualization_layers()
+			_update_camera_cull_mask()
+
+@export_color_no_alpha var ray_color: Color = Color(0.0, 0.6484, 1.0):
+	set(value):
+		ray_color = value
+		if is_node_ready() and _is_vis:
+			_update_visualization()
+
+@export_color_no_alpha var ray_hit_color: Color = Color(0.9569, 0.2353, 0.302):
+	set(value):
+		ray_hit_color = value
+		if is_node_ready() and _is_vis:
+			_update_visualization()
+
+@export_color_no_alpha var pointer_color: Color = Color(0.6, 0.5, 0.9):
+	set(value):
+		pointer_color = value
+		if is_node_ready() and _is_vis:
+			_update_visualization()
+
+# Single-ray (center ray) latest results — 100% backward compatible.
+var last_collision_point: Vector3 = Vector3.ZERO
+var last_collision_color: Color = Color.BLACK
+var last_collision_normal: Vector3 = Vector3.ZERO
+var last_distance: float = 0.0
+var last_is_colliding: bool = false
+
+# Full multi-ray grid results (flat row-major: index = y * grid_size.x + x).
+var collision_points: PackedVector3Array = PackedVector3Array()
+var collision_normals: PackedVector3Array = PackedVector3Array()
+var collision_colors: PackedColorArray = PackedColorArray()
+var collision_distances: PackedFloat32Array = PackedFloat32Array()
+var collision_hits: PackedByteArray = PackedByteArray()
+
+var _arrays_initialized: bool = false
+var _sub_viewport: SubViewport
+var _camera_3d: Camera3D
+var _use_rd_backend: bool = false
+var _compositor_effect: ProximitySensorCompositorEffect
+var _overlay_mesh_instance: MeshInstance3D
+var _overlay_material: ShaderMaterial
+
+var _target_length: float = 1.0
+var _ray_direction: Vector3 = Vector3.DOWN
+var _elapsed_since_update: float = 0.0
+var _compat_readback_pending: bool = false
+var _compat_cam_transform: Transform3D = Transform3D.IDENTITY
+var _compat_grid_size: Vector2i = Vector2i.ONE
+var _compat_is_perspective: bool = false
+var _compat_cam_far: float = 1.005
+var _compat_sensor_size: float = 0.005
+var _compat_fov: float = 60.0
+
+# Batched GPU-instanced MultiMesh debug visualization
+var _vis_root: Node3D
+var _vis_rays_mmi: MultiMeshInstance3D
+var _vis_endpoints_mmi: MultiMeshInstance3D
+var _vis_hit_spheres_mmi: MultiMeshInstance3D
+var _vis_arrow_bodies_mmi: MultiMeshInstance3D
+var _vis_arrow_heads_mmi: MultiMeshInstance3D
+var _vis_ray_mesh: CylinderMesh
+var _vis_sphere_mesh: SphereMesh
+var _vis_hit_sphere_mesh: SphereMesh
+var _vis_arrow_body_mesh: CylinderMesh
+var _vis_arrow_head_mesh: CylinderMesh
+var _vis_pointer_mat: StandardMaterial3D
+var _vis_pointer_outline_mat: StandardMaterial3D
+var _vis_cone_mat: StandardMaterial3D
+var _vis_cone_outline_mat: ShaderMaterial
+var _is_vis: bool = false
+
+
+func _ready() -> void:
+	_resize_result_arrays()
+	_use_rd_backend = RenderingServer.get_rendering_device() != null
+	_setup_subviewport_and_camera()
+	_update_viewport_and_projection()
+	_sync_camera_transform()
+	_refresh_visualization_state()
+	_apply_enabled_state()
+
+
+func _enter_tree() -> void:
+	if _use_rd_backend and _camera_3d != null and _compositor_effect == null:
+		_attach_compositor_effect()
+
+
+func _exit_tree() -> void:
+	if _compat_readback_pending and RenderingServer.frame_post_draw.is_connected(_on_compat_frame_post_draw):
+		RenderingServer.frame_post_draw.disconnect(_on_compat_frame_post_draw)
+	_compat_readback_pending = false
+	if _compositor_effect != null:
+		_compositor_effect.dispose()
+		_compositor_effect = null
+	if _camera_3d != null:
+		_camera_3d.compositor = null
+
+
+func _process(delta: float) -> void:
+	if not enabled:
+		return
+	if update_interval > 0.0:
+		_elapsed_since_update += delta
+		if _elapsed_since_update < update_interval:
+			return
+		_elapsed_since_update = fmod(_elapsed_since_update, update_interval)
+	_trigger_capture(false)
+
+
+#region Setup
+
+static func _get_shared_environment() -> Environment:
+	if _shared_environment == null:
+		_shared_environment = Environment.new()
+		_shared_environment.background_mode = Environment.BG_COLOR
+		_shared_environment.background_color = Color.BLACK
+		_shared_environment.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	return _shared_environment
+
+
+static func _get_shared_vis_material() -> StandardMaterial3D:
+	if _shared_vis_material == null:
+		_shared_vis_material = StandardMaterial3D.new()
+		_shared_vis_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_shared_vis_material.vertex_color_use_as_albedo = true
+		_shared_vis_material.vertex_color_is_srgb = true
+		_shared_vis_material.disable_fog = true
+		_shared_vis_material.disable_receive_shadows = true
+	return _shared_vis_material
+
+
+func _resize_result_arrays() -> void:
+	var count := grid_size.x * grid_size.y
+	collision_points.resize(count)
+	collision_normals.resize(count)
+	collision_colors.resize(count)
+	collision_distances.resize(count)
+	collision_hits.resize(count)
+	collision_hits.fill(0)
+	_arrays_initialized = true
+
+
+func _setup_subviewport_and_camera() -> void:
+	# Clean up any stale internal viewport left behind by an editor @tool hot-reload.
+	for child in get_children(true):
+		if child is SubViewport and child.has_meta(&"_proximity_sensor_internal"):
+			child.queue_free()
+
+	_sub_viewport = SubViewport.new()
+	_sub_viewport.set_meta(&"_proximity_sensor_internal", true)
+	_sub_viewport.size = grid_size * _TILE_SIZE
+	_sub_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	_sub_viewport.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
+	_sub_viewport.handle_input_locally = false
+	_sub_viewport.gui_disable_input = true
+	_sub_viewport.audio_listener_enable_2d = false
+	_sub_viewport.audio_listener_enable_3d = false
+	_sub_viewport.canvas_cull_mask = 0
+	_sub_viewport.msaa_3d = Viewport.MSAA_DISABLED
+	_sub_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	_sub_viewport.use_taa = false
+	_sub_viewport.use_debanding = false
+	_sub_viewport.anisotropic_filtering_level = Viewport.ANISOTROPY_DISABLED
+	_sub_viewport.positional_shadow_atlas_size = 0
+	_sub_viewport.positional_shadow_atlas_quad_0 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
+	_sub_viewport.positional_shadow_atlas_quad_1 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
+	_sub_viewport.positional_shadow_atlas_quad_2 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
+	_sub_viewport.positional_shadow_atlas_quad_3 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
+	_sub_viewport.use_occlusion_culling = true
+	# Use linear RGBA16F on Forward+/Mobile (avoids Mobile's 10-bit 0.5x luminance scaling);
+	# use standard RGBA8 on Compatibility for exact 18-bit error-tolerant channel packing.
+	_sub_viewport.use_hdr_2d = _use_rd_backend
+	_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
+	add_child(_sub_viewport, false, Node.INTERNAL_MODE_BACK)
+
+	_camera_3d = Camera3D.new()
+	_camera_3d.near = _CAMERA_NEAR
+	_camera_3d.far = _CAMERA_NEAR + 1.0
+	_camera_3d.environment = _get_shared_environment()
 	_sub_viewport.add_child(_camera_3d)
-	_camera_3d.position=Vector3.ZERO
-	_camera_3d.rotation=Vector3.ZERO
-	_camera_3d.cull_mask = cull_mask
-	
-	#overlay
-	var cam_overlay:MeshInstance3D = MeshInstance3D.new()
-	var overlay_mesh:QuadMesh = QuadMesh.new()
-	cam_overlay.mesh=overlay_mesh
-	overlay_mesh.material=_overlay_material
-	overlay_mesh.size = Vector2.ONE*0.005
-	_camera_3d.add_child(cam_overlay)
-	cam_overlay.position =Vector3(0.,0., -_camera_near-0.0001)
-	cam_overlay.rotation=Vector3.ZERO
-	cam_overlay.layers=1048575
+	_update_camera_cull_mask()
 
-
-#region Setup_Visualization
-var _body:MeshInstance3D
-var _endpoint:MeshInstance3D
-var _arrow:MeshInstance3D
-var _startpoint:MeshInstance3D
-var _arrowbody:MeshInstance3D
-var _arrow_head:CSGCylinder3D
-var _ray_mesh:CylinderMesh
-var _sphere_mesh:SphereMesh
-var _ray_mat:ShaderMaterial
-var _pointer_mat:ShaderMaterial
-var _vis_shader:Shader
-var _is_vis:bool=false
-func _disable_visualization():
-	_body.queue_free()
-	_endpoint.queue_free()
-	_arrow.queue_free()
-	_startpoint.queue_free()
-	_arrowbody.queue_free()
-	_arrow_head.queue_free()
-	_is_vis=false
-func _setup_visualization():
-	
-	_vis_shader=Shader.new()
-	_vis_shader.code="""shader_type spatial; render_mode cull_back;uniform vec3 color: source_color= vec3(1.);void fragment() {ALBEDO = color.xyz;EMISSION=color.xyz/2.;}"""
-	_body=MeshInstance3D.new()
-	_endpoint=MeshInstance3D.new()
-	_arrow=MeshInstance3D.new()
-	_startpoint=MeshInstance3D.new()
-	_arrowbody=MeshInstance3D.new()
-	_arrow_head= CSGCylinder3D.new()
-	_ray_mesh=CylinderMesh.new()
-	_sphere_mesh=SphereMesh.new()
-	
-	_sphere_mesh.radial_segments=15
-	_sphere_mesh.rings=15
-	_sphere_mesh.radius=0.007*(Visualization_Thickness/100)
-	_sphere_mesh.height=_sphere_mesh.radius*2
-
-	
-	_ray_mat=ShaderMaterial.new()
-	_ray_mat.shader=_vis_shader
-	_ray_mat.set_shader_parameter("color",ray_color)
-	
-	_pointer_mat=ShaderMaterial.new()
-	_pointer_mat.shader=_vis_shader
-	_pointer_mat.set_shader_parameter("color",pointer_color)
-
-
-	_startpoint.mesh=_sphere_mesh
-	_startpoint.set_surface_override_material(0,_ray_mat)
-	_camera_3d.add_child(_startpoint)
-	_startpoint.position=Vector3.ZERO-Vector3(0.,0.,_camera_near)
-	_startpoint.rotation=Vector3.ZERO
-	
-
-	_endpoint.mesh=_sphere_mesh
-	_endpoint.set_surface_override_material(0,_ray_mat)
-	_camera_3d.add_child(_endpoint)
-	_endpoint.position=Vector3.ZERO
-	
-	_ray_mesh.top_radius=0.003*(Visualization_Thickness/100)
-	_ray_mesh.bottom_radius=0.0015*(Visualization_Thickness/100)
-	_ray_mesh.height=_camera_far-_camera_near
-	_ray_mesh.radial_segments=6
-	_ray_mesh.rings=1
-	
-	_body.mesh=_ray_mesh
-	_body.set_surface_override_material(0,_ray_mat)
-	_camera_3d.add_child(_body)
-	_body.position=Vector3.ZERO
-	_body.rotation_degrees=Vector3(90,0,0)
-
-	
-	_arrow.mesh=_sphere_mesh.duplicate()
-	_arrow.mesh.radius+=0.002*(Visualization_Thickness/100)
-	_arrow.mesh.height=_arrow.mesh.radius*2
-	_arrow.set_surface_override_material(0,_pointer_mat)
-	_camera_3d.add_child(_arrow)
-
-	_arrow.position=Vector3.ZERO
-	_arrow.rotation_degrees=Vector3(90,0,0)
-
-	_arrow_head.radius=0.02*(Visualization_Thickness/100)
-	var arrow_head_size =0.04*(Visualization_Thickness/100)
-	_arrow_head.height=arrow_head_size
-	_arrow_head.sides=4
-	_arrow_head.cone=true
-	_arrow_head.smooth_faces=false
-	_arrow_head.material=_pointer_mat
-	_arrow.add_child(_arrow_head)
-	var arrow_head_height = 0.15*(Visualization_Thickness/100)
-	_arrow_head.position=Vector3(0,0,-arrow_head_height)
-	_arrow_head.rotation_degrees=Vector3(-90,0,0)
-
-	var arrowbody_height = arrow_head_height-(arrow_head_size/2)
-	_arrowbody.mesh=_ray_mesh.duplicate()
-	_arrowbody.mesh.height=arrowbody_height
-	_arrowbody.set_surface_override_material(0,_pointer_mat)
-	_arrow.add_child(_arrowbody)
-	_arrowbody.position=Vector3(0,0,-(arrowbody_height/2))
-	_arrowbody.rotation_degrees=Vector3(90,0,0)
-
-	_startpoint.layers=524288
-	_startpoint.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_endpoint.layers=524288
-	_endpoint.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_body.layers=524288
-	_body.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_arrow.layers=524288
-	_arrow.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_arrowbody.layers=524288
-	_arrowbody.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_arrow_head.layers=524288
-	_arrow_head.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_is_vis=true
-
-func _update_visualization(_hitpoint,_normaldirection):
-	_endpoint.position.z = -_camera_far
-	var camfar=_camera_far-_camera_near
-	_ray_mesh.height = camfar
-	if !is_equal_approx((-_body.position.z/2.),camfar/2.+_camera_near):
-		_body.position.z = -camfar/2.-_camera_near
-	_arrow.global_position = _hitpoint
-	if _normaldirection.is_equal_approx(Vector3.ZERO):
-		_look(_arrow,_hitpoint+_camera_3d.global_basis*Vector3.FORWARD)
+	if _use_rd_backend:
+		_attach_compositor_effect()
 	else:
-		_look(_arrow,_hitpoint+_normaldirection)
+		_setup_compat_overlay()
+
+
+func _attach_compositor_effect() -> void:
+	_compositor_effect = ProximitySensorCompositorEffect.new()
+	_compositor_effect.async_readback = async_readback
+	_compositor_effect.force_depth_normal = (normal_source == NormalSource.DEPTH_RECONSTRUCTED)
+	_compositor_effect.grid_size = grid_size
+	_compositor_effect.is_perspective = (projection_mode == ProjectionMode.PERSPECTIVE)
+	_compositor_effect.cam_near = _CAMERA_NEAR
+	_compositor_effect.result_callback = _on_rd_readback
+	var comp := Compositor.new()
+	comp.compositor_effects = [_compositor_effect]
+	_camera_3d.compositor = comp
+
+
+func _setup_compat_overlay() -> void:
+	if _shared_compat_quad == null:
+		_shared_compat_quad = QuadMesh.new()
+		_shared_compat_quad.size = Vector2.ONE
+
+	_overlay_material = ShaderMaterial.new()
+	_overlay_material.shader = _OVERLAY_SHADER
+	_overlay_material.set_shader_parameter(&"expected_vp_size", Vector2(grid_size * _TILE_SIZE))
+	_overlay_material.set_shader_parameter(&"cam_near", _CAMERA_NEAR)
+	_overlay_material.set_shader_parameter(&"cam_far", _camera_3d.far)
+
+	_overlay_mesh_instance = MeshInstance3D.new()
+	_overlay_mesh_instance.mesh = _shared_compat_quad
+	_overlay_mesh_instance.material_override = _overlay_material
+	_overlay_mesh_instance.extra_cull_margin = 16384.0
+	_overlay_mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_overlay_mesh_instance.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	# Visible to all layers so cull_mask changes never hide it from the sensor camera;
+	# vertex shader clips it offscreen for every viewport whose size doesn't match this sensor.
+	_overlay_mesh_instance.layers = 1048575
+	_camera_3d.add_child(_overlay_mesh_instance)
+
+
+func _update_viewport_and_projection() -> void:
+	if _sub_viewport == null or _camera_3d == null:
+		return
+
+	var vp_size := grid_size * _TILE_SIZE
+	if _sub_viewport.size != vp_size:
+		_sub_viewport.size = vp_size
+
+	var is_persp := (projection_mode == ProjectionMode.PERSPECTIVE)
+	_camera_3d.projection = Camera3D.PROJECTION_PERSPECTIVE if is_persp else Camera3D.PROJECTION_ORTHOGONAL
+	_camera_3d.keep_aspect = Camera3D.KEEP_WIDTH if grid_size.x >= grid_size.y else Camera3D.KEEP_HEIGHT
+	_camera_3d.size = sensor_size
+	_camera_3d.fov = fov
+
+	if _compositor_effect != null:
+		_compositor_effect.grid_size = grid_size
+		_compositor_effect.is_perspective = is_persp
+		_compositor_effect.cam_near = _CAMERA_NEAR
+	if _overlay_material != null:
+		_overlay_material.set_shader_parameter(&"expected_vp_size", Vector2(vp_size))
+
+
+func _apply_enabled_state() -> void:
+	set_process(enabled)
+	if not enabled and _sub_viewport != null:
+		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	if _compositor_effect != null:
+		_compositor_effect.enabled = true
+
+
+func _update_camera_cull_mask() -> void:
+	if _camera_3d == null:
+		return
+	var mask := cull_mask
+	if _is_vis:
+		mask &= ~(1 << (visualization_layer - 1))
+	_camera_3d.cull_mask = mask
+
+
+func _sync_camera_transform() -> bool:
+	if _camera_3d == null or not is_inside_tree():
+		return false
+
+	var world_target_vec := global_basis * target_position
+	var length := world_target_vec.length()
+	if length < _MIN_TARGET_LENGTH:
+		_target_length = 0.0
+		return false
+
+	_target_length = length
+	_ray_direction = world_target_vec / length
+
+	var is_persp := (projection_mode == ProjectionMode.PERSPECTIVE)
+	var cam_far := maxf(_target_length, _CAMERA_NEAR + 0.001) if is_persp else (_target_length + _CAMERA_NEAR)
+	if not is_equal_approx(_camera_3d.far, cam_far):
+		_camera_3d.far = cam_far
+		if _overlay_material != null:
+			_overlay_material.set_shader_parameter(&"cam_far", cam_far)
+
+	# For Orthogonal: shift backwards by _CAMERA_NEAR so near plane lies exactly on global_position.
+	# For Perspective: keep camera origin at global_position so all diverging rays originate there.
+	var cam_pos := global_position if is_persp else (global_position - _ray_direction * _CAMERA_NEAR)
+	var look_target := global_position + world_target_vec
+	_camera_3d.global_position = cam_pos
+	_safe_look_at(_camera_3d, look_target)
+	return true
+
+
+static func _safe_look_at(node: Node3D, target: Vector3) -> void:
+	var dir := target - node.global_position
+	if dir.length_squared() < 1e-10:
+		return
+	var dir_n := dir.normalized()
+	var up := Vector3.UP if absf(dir_n.dot(Vector3.UP)) < 0.999 else Vector3.RIGHT
+	node.look_at(target, up)
+
+
+static func _compute_ray_view_endpoints(
+	rx: int,
+	ry: int,
+	g_size: Vector2i,
+	is_persp: bool,
+	s_size: float,
+	fov_deg: float,
+	cam_far: float
+) -> Array[Vector3]:
+	var gx := float(g_size.x)
+	var gy := float(g_size.y)
+	var aspect := gx / gy
+	var u := (float(rx) + 0.5) / gx
+	var v := (float(ry) + 0.5) / gy
+
+	if is_persp:
+		var tan_hx: float
+		var tan_hy: float
+		if g_size.x >= g_size.y:
+			tan_hx = tan(deg_to_rad(fov_deg * 0.5))
+			tan_hy = tan_hx / aspect
+		else:
+			tan_hy = tan(deg_to_rad(fov_deg * 0.5))
+			tan_hx = tan_hy * aspect
+		var nx := u * 2.0 - 1.0
+		var ny := 1.0 - v * 2.0
+		var end_v := Vector3(nx * tan_hx * cam_far, ny * tan_hy * cam_far, -cam_far)
+		return [Vector3.ZERO, end_v]
+	else:
+		var ortho_w: float
+		var ortho_h: float
+		if g_size.x >= g_size.y:
+			ortho_w = s_size
+			ortho_h = s_size / aspect
+		else:
+			ortho_h = s_size
+			ortho_w = s_size * aspect
+		var vx := (u - 0.5) * ortho_w
+		var vy := (0.5 - v) * ortho_h
+		return [Vector3(vx, vy, -_CAMERA_NEAR), Vector3(vx, vy, -cam_far)]
+
 #endregion
 
 
-func _look(it:Node3D,to:Vector3):
-	if (it.position-to)!=Vector3.ZERO:
-		if !abs(((it.global_position)-to).normalized()).is_equal_approx(Vector3.UP):
-			it.look_at(to)
-		else:
-			it.look_at(to,Vector3.RIGHT)
+#region Capture & Readback
 
-func _check_vis(a=Visualize)->bool:
-	if !_is_ready:
-		await ready
-	if a==0:
-		return true
+func _trigger_capture(priority: bool) -> void:
+	if not _sync_camera_transform():
+		_apply_empty_results()
+		return
+
+	if _use_rd_backend:
+		if _compositor_effect == null:
+			_attach_compositor_effect()
+		if priority:
+			_compositor_effect.request_priority_readback()
+		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	else:
-		if a !=3:
-			if a==1:
-				if Engine.is_editor_hint() || get_tree().debug_collisions_hint:
-					return true
-				else :
-					return false
-			else:
-				if Engine.is_editor_hint():
-					return true
+		if _compat_readback_pending:
+			return
+		_compat_readback_pending = true
+		_compat_cam_transform = _camera_3d.global_transform
+		_compat_grid_size = grid_size
+		_compat_is_perspective = (projection_mode == ProjectionMode.PERSPECTIVE)
+		_compat_cam_far = _camera_3d.far
+		_compat_sensor_size = sensor_size
+		_compat_fov = fov
+		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		RenderingServer.frame_post_draw.connect(_on_compat_frame_post_draw, CONNECT_ONE_SHOT)
+
+
+func _apply_empty_results() -> void:
+	var count := grid_size.x * grid_size.y
+	if collision_points.size() != count:
+		_resize_result_arrays()
+	for i in count:
+		collision_points[i] = global_position
+		collision_normals[i] = Vector3.ZERO
+		collision_colors[i] = Color.BLACK
+		collision_distances[i] = 0.0
+		collision_hits[i] = 0
+	_finalize_grid_update()
+
+
+func _on_rd_readback(bytes: PackedByteArray, cam_transform: Transform3D, active_grid: Vector2i, _persp: bool) -> void:
+	if not is_inside_tree():
+		return
+	if active_grid != grid_size:
+		return # Discard stale frame from before grid_size changed.
+
+	var count := active_grid.x * active_grid.y
+	if bytes.size() < count * ProximitySensorCompositorEffect.BYTES_PER_RAY:
+		return
+	if collision_points.size() != count:
+		_resize_result_arrays()
+
+	var floats := bytes.to_float32_array()
+	var cam_basis := cam_transform.basis
+	var stride := ProximitySensorCompositorEffect.FLOATS_PER_RAY
+
+	for i in count:
+		var base := i * stride
+		var view_pos := Vector3(floats[base], floats[base + 1], floats[base + 2])
+		var hit := floats[base + 3] > 0.5
+		var dist := floats[base + 7]
+
+		collision_points[i] = cam_transform * view_pos
+		collision_distances[i] = dist
+		collision_hits[i] = 1 if hit else 0
+
+		if hit:
+			var view_n := Vector3(floats[base + 4], floats[base + 5], floats[base + 6])
+			collision_normals[i] = (cam_basis * view_n).normalized()
+			var r := clampf(floats[base + 8], 0.0, 1.0)
+			var g := clampf(floats[base + 9], 0.0, 1.0)
+			var b := clampf(floats[base + 10], 0.0, 1.0)
+			collision_colors[i] = Color(r, g, b, 1.0).linear_to_srgb()
+		else:
+			collision_normals[i] = Vector3.ZERO
+			collision_colors[i] = Color.BLACK
+
+	_finalize_grid_update()
+
+
+func _on_compat_frame_post_draw() -> void:
+	_compat_readback_pending = false
+	if not is_inside_tree() or _sub_viewport == null:
+		return
+	if _compat_grid_size != grid_size:
+		return
+
+	var tex := _sub_viewport.get_texture()
+	if tex == null:
+		return
+	var img := tex.get_image()
+	if img == null or img.get_width() < _compat_grid_size.x * _TILE_SIZE or img.get_height() < _compat_grid_size.y * _TILE_SIZE:
+		return
+
+	var gx := _compat_grid_size.x
+	var gy := _compat_grid_size.y
+	var count := gx * gy
+	if collision_points.size() != count:
+		_resize_result_arrays()
+
+	var cam_xf := _compat_cam_transform
+	var ray_dir_fallback := (-cam_xf.basis.z).normalized()
+	var depth_range := maxf(_compat_cam_far - _CAMERA_NEAR, 1e-6)
+
+	for ry in gy:
+		var py := ry * _TILE_SIZE
+		for rx in gx:
+			var px := rx * _TILE_SIZE
+			var idx := ry * gx + rx
+
+			var p_depth_hi := img.get_pixel(px, py)
+			var p_depth_lo := img.get_pixel(px + 1, py + 1)
+			var p_normal := img.get_pixel(px + 1, py)
+			var p_color := img.get_pixel(px + 2, py)
+			var p_hit := img.get_pixel(px, py + 1)
+
+			var hit := p_hit.r > 0.5
+			var endpoints := _compute_ray_view_endpoints(
+				rx, ry, _compat_grid_size, _compat_is_perspective,
+				_compat_sensor_size, _compat_fov, _compat_cam_far
+			)
+			var start_v := endpoints[0]
+			var end_v := endpoints[1]
+
+			if hit:
+				var norm_depth := _unpack_24bit_split(p_depth_hi, p_depth_lo)
+				var linear_z := _CAMERA_NEAR + norm_depth * depth_range
+				var view_pos: Vector3
+				var dist: float
+				if _compat_is_perspective:
+					var frac := linear_z / maxf(_compat_cam_far, 1e-6)
+					view_pos = end_v * frac
+					dist = view_pos.length()
 				else:
-					return false
-		else:
-			return false
+					view_pos = Vector3(start_v.x, start_v.y, -linear_z)
+					dist = maxf(linear_z - _CAMERA_NEAR, 0.0)
 
-var _is_ready:bool = false
+				collision_points[idx] = cam_xf * view_pos
+				collision_distances[idx] = dist
+				collision_hits[idx] = 1
+				var raw_n := Vector3(
+					clampf((p_normal.r * 255.0 - 128.0) / 127.0, -1.0, 1.0),
+					clampf((p_normal.g * 255.0 - 128.0) / 127.0, -1.0, 1.0),
+					clampf((p_normal.b * 255.0 - 128.0) / 127.0, -1.0, 1.0)
+				)
+				collision_normals[idx] = raw_n.normalized() if raw_n.length_squared() > 1e-6 else -ray_dir_fallback
+				collision_colors[idx] = Color(p_color.r, p_color.g, p_color.b, 1.0)
+			else:
+				collision_points[idx] = cam_xf * end_v
+				collision_distances[idx] = end_v.length() if _compat_is_perspective else maxf(_compat_cam_far - _CAMERA_NEAR, 0.0)
+				collision_hits[idx] = 0
+				collision_normals[idx] = Vector3.ZERO
+				collision_colors[idx] = Color.BLACK
 
-func _ready() -> void:
-	
-	_is_ready=true
-	_setup_subviewport_camera_overlay()
-	if await _check_vis():
-		_setup_visualization()
-
-
-func _color_to_vec3(a:Color)->Vector3:
-	return Vector3(a.r,a.g,a.b)
-func _color_to_vec3_snap(a:Color)->Vector3:
-	return Vector3(snapped(a.r,0.01),snapped(a.g,0.01),snapped(a.b,0.01))
-func _add_vec3(a:Vector3)->float:
-	return a.x+a.y+a.z
-var _pixel_coords=[Vector2(0,0),Vector2(1,0),Vector2(2,0),Vector2(0,1),Vector2(1,1),Vector2(2,1),Vector2(0,2),Vector2(1,2),Vector2(2,2)]
-func _get_pixel(a:int,texture:Image)->Color:
-	return texture.get_pixel(_pixel_coords[a].x,_pixel_coords[a].y).srgb_to_linear()
+	_finalize_grid_update()
 
 
-var last_collision_point:Vector3
-var last_collision_color:Color
-var last_collision_normal:Vector3
-var last_distance:float=0
+static func _unpack_24bit_split(hi: Color, lo: Color) -> float:
+	var n0 := clampi(roundi(hi.r * 255.0) >> 4, 0, 15)
+	var n1 := clampi(roundi(hi.g * 255.0) >> 4, 0, 15)
+	var n2 := clampi(roundi(hi.b * 255.0) >> 4, 0, 15)
+	var n3 := clampi(roundi(lo.r * 255.0) >> 4, 0, 15)
+	var n4 := clampi(roundi(lo.g * 255.0) >> 4, 0, 15)
+	var n5 := clampi(roundi(lo.b * 255.0) >> 4, 0, 15)
+	var scaled := (n0 << 20) | (n1 << 16) | (n2 << 12) | (n3 << 8) | (n4 << 4) | n5
+	return float(scaled) / 16777215.0
 
 
-const COLLISION_POINT_ID:int=0
-const COLLISION_NORMAL_ID:int=1
-const COLLISION_COLOR_ID:int=2
-const DISTANCE_ID:int=3
+func _finalize_grid_update() -> void:
+	var center_idx := (grid_size.y >> 1) * grid_size.x + (grid_size.x >> 1)
+	if center_idx >= 0 and center_idx < collision_points.size():
+		last_is_colliding = collision_hits[center_idx] != 0
+		last_collision_point = collision_points[center_idx]
+		last_collision_normal = collision_normals[center_idx]
+		last_collision_color = collision_colors[center_idx]
+		last_distance = collision_distances[center_idx]
 
-func cast()->Array:
-	if _camera_3d.far !=_overlay_material.get("shader_parameter/camfar"):
-		_camera_3d.far=_camera_far
-		_overlay_material.set("shader_parameter/camfar",_camera_far)
-	_camera_3d.global_position=self.global_position+global_basis*Vector3(0,_camera_near,0)
-	_look(_camera_3d,global_transform.origin+global_basis*target_position)
-	_sub_viewport.render_target_update_mode= SubViewport.UPDATE_ONCE
-	await  RenderingServer.frame_post_draw
-	var texture:Image =_sub_viewport.get_texture().get_image()
-	last_distance=0
-	for i in 7:
-		last_distance+= _add_vec3(_color_to_vec3(_get_pixel(i,texture)))
-	last_distance = (last_distance/3.)*(_camera_far/7.)-_camera_near
-	last_collision_point=global_position+_camera_3d.global_basis*Vector3(0.,0.,-last_distance)
+	if _is_vis:
+		_update_visualization()
 
-	last_collision_color=_get_pixel(8,texture)
-	last_collision_normal=_color_to_vec3_snap(_get_pixel(7,texture))*2.-Vector3.ONE
-	if await _check_vis():
-		_update_visualization(last_collision_point,last_collision_normal)
-		if is_colliding():
-			_ray_mat.set_shader_parameter("color",ray_hit_color)
-		else:
-			_ray_mat.set_shader_parameter("color",ray_color)
-	return [last_collision_point,last_collision_normal,last_collision_color,last_distance]
+	collision_updated.emit(
+		last_collision_point,
+		last_collision_normal,
+		last_collision_color,
+		last_distance,
+		last_is_colliding
+	)
+	grid_updated.emit()
+	_readback_completed.emit()
 
-func get_collision_point():
-	if enabled && is_colliding():
+#endregion
+
+
+#region Public API
+
+## Triggers a sensor capture and awaits the GPU result.
+## Works regardless of whether `enabled` is true or false.
+## Returns [collision_point, collision_normal, collision_color, distance] for the center ray.
+func cast() -> Array:
+	if not is_inside_tree():
+		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
+	if not is_node_ready():
+		await ready
+	if not _sync_camera_transform():
+		_apply_empty_results()
+		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
+
+	_trigger_capture(true)
+	await _readback_completed
+	return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
+
+
+## Triggers a sensor capture and awaits the full multi-ray grid result dictionary.
+func cast_all() -> Dictionary:
+	await cast()
+	return {
+		"points": collision_points,
+		"normals": collision_normals,
+		"colors": collision_colors,
+		"distances": collision_distances,
+		"hits": collision_hits,
+		"grid_size": grid_size,
+	}
+
+
+func get_collision_point() -> Variant:
+	if enabled and last_is_colliding:
 		return last_collision_point
-	else:
-		return null
-func get_collision_normal():
-	if enabled && is_colliding():
+	return null
+
+
+func get_collision_normal() -> Variant:
+	if enabled and last_is_colliding:
 		return last_collision_normal
-	else:
-		return null
-func get_collision_color():
-	if enabled && is_colliding():
+	return null
+
+
+func get_collision_color() -> Variant:
+	if enabled and last_is_colliding:
 		return last_collision_color
-	else:
-		return null
-func is_colliding()->bool:
-	if enabled:
-		if is_equal_approx(last_distance,_camera_far-_camera_near):
-			return false
-		else:
-			return true
-	else:
+	return null
+
+
+func get_collision_distance() -> float:
+	if enabled and last_is_colliding:
+		return last_distance
+	return _target_length
+
+
+func is_colliding() -> bool:
+	return enabled and last_is_colliding
+
+
+# --- Multi-Ray Grid Helpers ---
+
+func get_ray_count() -> int:
+	return grid_size.x * grid_size.y
+
+
+func get_ray_index(x: int, y: int) -> int:
+	return y * grid_size.x + x
+
+
+func is_ray_colliding(index: int) -> bool:
+	return enabled and index >= 0 and index < collision_hits.size() and collision_hits[index] != 0
+
+
+func is_ray_colliding_2d(x: int, y: int) -> bool:
+	if x < 0 or x >= grid_size.x or y < 0 or y >= grid_size.y:
 		return false
-
-func _process(delta: float) -> void:
-
-	if enabled:
-		cast()
+	return is_ray_colliding(y * grid_size.x + x)
 
 
+func get_ray_collision_point(index: int) -> Variant:
+	if is_ray_colliding(index):
+		return collision_points[index]
+	return null
 
+
+func get_ray_collision_normal(index: int) -> Variant:
+	if is_ray_colliding(index):
+		return collision_normals[index]
+	return null
+
+
+func get_ray_collision_color(index: int) -> Variant:
+	if is_ray_colliding(index):
+		return collision_colors[index]
+	return null
+
+
+func get_ray_collision_distance(index: int) -> float:
+	if index >= 0 and index < collision_distances.size():
+		return collision_distances[index]
+	return _target_length
+
+
+func get_any_colliding() -> bool:
+	if not enabled:
+		return false
+	for h in collision_hits:
+		if h != 0:
+			return true
+	return false
+
+
+func get_hit_count() -> int:
+	if not enabled:
+		return 0
+	var hits := 0
+	for h in collision_hits:
+		if h != 0:
+			hits += 1
+	return hits
+
+
+## Returns the flat index of the closest colliding ray, or -1 if no ray is colliding.
+func get_closest_hit_index() -> int:
+	var best_idx := -1
+	var best_dist := INF
+	for i in collision_hits.size():
+		if collision_hits[i] != 0 and collision_distances[i] < best_dist:
+			best_dist = collision_distances[i]
+			best_idx = i
+	return best_idx
+
+#endregion
+
+
+#region Debug Visualization (GPU-Instanced MultiMesh)
+
+func _should_visualize() -> bool:
+	match Visualize:
+		VISUALIZE_ALWAYS:
+			return true
+		VISUALIZE_EDITOR_AND_DEBUG:
+			return Engine.is_editor_hint() or (is_inside_tree() and get_tree().debug_collisions_hint)
+		VISUALIZE_EDITOR:
+			return Engine.is_editor_hint()
+		_:
+			return false
+
+
+func _refresh_visualization_state() -> void:
+	if _should_visualize():
+		if not _is_vis:
+			_setup_visualization()
+	else:
+		if _is_vis:
+			_disable_visualization()
+	_update_camera_cull_mask()
+
+
+func _disable_visualization() -> void:
+	if is_instance_valid(_vis_root):
+		_vis_root.queue_free()
+	_vis_root = null
+	_vis_rays_mmi = null
+	_vis_endpoints_mmi = null
+	_vis_hit_spheres_mmi = null
+	_vis_arrow_bodies_mmi = null
+	_vis_arrow_heads_mmi = null
+	_vis_ray_mesh = null
+	_vis_sphere_mesh = null
+	_vis_hit_sphere_mesh = null
+	_vis_arrow_body_mesh = null
+	_vis_arrow_head_mesh = null
+	_vis_pointer_mat = null
+	_vis_pointer_outline_mat = null
+	_vis_cone_mat = null
+	_vis_cone_outline_mat = null
+	_is_vis = false
+
+
+func _setup_visualization() -> void:
+	if _camera_3d == null:
+		return
+	var vis_mat := _get_shared_vis_material()
+
+	_vis_pointer_outline_mat = StandardMaterial3D.new()
+	_vis_pointer_outline_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_vis_pointer_outline_mat.cull_mode = BaseMaterial3D.CULL_FRONT
+	_vis_pointer_outline_mat.albedo_color = Color.BLACK
+	_vis_pointer_outline_mat.grow = true
+	_vis_pointer_outline_mat.disable_fog = true
+	_vis_pointer_outline_mat.disable_receive_shadows = true
+
+	_vis_pointer_mat = StandardMaterial3D.new()
+	_vis_pointer_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_vis_pointer_mat.vertex_color_use_as_albedo = true
+	_vis_pointer_mat.vertex_color_is_srgb = true
+	_vis_pointer_mat.disable_fog = true
+	_vis_pointer_mat.disable_receive_shadows = true
+	_vis_pointer_mat.next_pass = _vis_pointer_outline_mat
+
+	if _shared_cone_outline_shader == null:
+		_shared_cone_outline_shader = Shader.new()
+		_shared_cone_outline_shader.code = _CONE_OUTLINE_SHADER_CODE
+	_vis_cone_outline_mat = ShaderMaterial.new()
+	_vis_cone_outline_mat.shader = _shared_cone_outline_shader
+
+	_vis_cone_mat = _vis_pointer_mat.duplicate()
+	_vis_cone_mat.next_pass = _vis_cone_outline_mat
+
+	_vis_root = Node3D.new()
+	_camera_3d.add_child(_vis_root)
+
+	# Unit-height ray cylinder scaled per-instance to exact ray length.
+	_vis_ray_mesh = CylinderMesh.new()
+	_vis_ray_mesh.height = 1.0
+	_vis_ray_mesh.radial_segments = 6
+	_vis_ray_mesh.rings = 1
+
+	_vis_sphere_mesh = SphereMesh.new()
+	_vis_sphere_mesh.radial_segments = 10
+	_vis_sphere_mesh.rings = 6
+
+	_vis_hit_sphere_mesh = SphereMesh.new()
+	_vis_hit_sphere_mesh.radial_segments = 10
+	_vis_hit_sphere_mesh.rings = 6
+
+	_vis_arrow_body_mesh = CylinderMesh.new()
+	_vis_arrow_body_mesh.radial_segments = 6
+	_vis_arrow_body_mesh.rings = 1
+
+	_vis_arrow_head_mesh = CylinderMesh.new()
+	_vis_arrow_head_mesh.top_radius = 0.0
+	_vis_arrow_head_mesh.radial_segments = 4
+	_vis_arrow_head_mesh.rings = 1
+
+	_vis_rays_mmi = _make_vis_multimesh(_vis_ray_mesh, vis_mat)
+	_vis_endpoints_mmi = _make_vis_multimesh(_vis_sphere_mesh, vis_mat)
+	_vis_hit_spheres_mmi = _make_vis_multimesh(_vis_hit_sphere_mesh, _vis_pointer_mat)
+	_vis_arrow_bodies_mmi = _make_vis_multimesh(_vis_arrow_body_mesh, _vis_pointer_mat)
+	_vis_arrow_heads_mmi = _make_vis_multimesh(_vis_arrow_head_mesh, _vis_cone_mat)
+
+	_vis_root.add_child(_vis_rays_mmi)
+	_vis_root.add_child(_vis_endpoints_mmi)
+	_vis_root.add_child(_vis_hit_spheres_mmi)
+	_vis_root.add_child(_vis_arrow_bodies_mmi)
+	_vis_root.add_child(_vis_arrow_heads_mmi)
+
+	_is_vis = true
+	_resize_visualization_multimeshes()
+	_update_visualization_thickness()
+	_update_visualization_layers()
+	_update_visualization()
+
+
+func _make_vis_multimesh(mesh_res: Mesh, mat: Material) -> MultiMeshInstance3D:
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.mesh = mesh_res
+
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.material_override = mat
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mmi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	mmi.extra_cull_margin = 16384.0
+	return mmi
+
+
+func _resize_visualization_multimeshes() -> void:
+	if not _is_vis:
+		return
+	var count := grid_size.x * grid_size.y
+	_vis_rays_mmi.multimesh.instance_count = count
+	_vis_endpoints_mmi.multimesh.instance_count = count * 2
+	_vis_hit_spheres_mmi.multimesh.instance_count = count
+	_vis_arrow_bodies_mmi.multimesh.instance_count = count
+	_vis_arrow_heads_mmi.multimesh.instance_count = count
+
+
+func _update_visualization_thickness() -> void:
+	if not _is_vis:
+		return
+	var s := Visualization_Thickness / 100.0
+
+	_vis_sphere_mesh.radius = 0.007 * s
+	_vis_sphere_mesh.height = _vis_sphere_mesh.radius * 2.0
+
+	_vis_ray_mesh.top_radius = 0.003 * s
+	_vis_ray_mesh.bottom_radius = 0.0015 * s
+
+	_vis_hit_sphere_mesh.radius = 0.009 * s
+	_vis_hit_sphere_mesh.height = _vis_hit_sphere_mesh.radius * 2.0
+
+	var head_size := 0.04 * s
+	var head_dist := 0.15 * s
+	_vis_arrow_head_mesh.bottom_radius = 0.02 * s
+	_vis_arrow_head_mesh.height = head_size
+
+	var arrow_body_len := head_dist - (head_size * 0.5)
+	_vis_arrow_body_mesh.top_radius = 0.003 * s
+	_vis_arrow_body_mesh.bottom_radius = 0.0015 * s
+	_vis_arrow_body_mesh.height = arrow_body_len
+
+	if _vis_pointer_outline_mat != null:
+		_vis_pointer_outline_mat.grow_amount = 0.0015 * s
+	if _vis_cone_outline_mat != null:
+		_vis_cone_outline_mat.set_shader_parameter(&"outline_width", 0.0025 * s)
+
+
+func _update_visualization_layers() -> void:
+	if not _is_vis:
+		return
+	var bit := 1 << (visualization_layer - 1)
+	_vis_rays_mmi.layers = bit
+	_vis_endpoints_mmi.layers = bit
+	_vis_hit_spheres_mmi.layers = bit
+	_vis_arrow_bodies_mmi.layers = bit
+	_vis_arrow_heads_mmi.layers = bit
+
+
+static func _basis_align_y(dir: Vector3) -> Basis:
+	var y_axis := dir.normalized()
+	var ref := Vector3.UP if absf(y_axis.dot(Vector3.UP)) < 0.999 else Vector3.RIGHT
+	var x_axis := ref.cross(y_axis).normalized()
+	var z_axis := x_axis.cross(y_axis).normalized()
+	return Basis(x_axis, y_axis, z_axis)
+
+
+func _update_visualization() -> void:
+	if not _is_vis or _camera_3d == null:
+		return
+
+	var gx := grid_size.x
+	var gy := grid_size.y
+	var count := gx * gy
+	if _vis_rays_mmi.multimesh.instance_count != count:
+		_resize_visualization_multimeshes()
+
+	var is_persp := (projection_mode == ProjectionMode.PERSPECTIVE)
+	var cam_far := _camera_3d.far
+	var cam_inv_xf := _camera_3d.global_transform.affine_inverse()
+	var cam_inv_basis := cam_inv_xf.basis
+
+	var s := Visualization_Thickness / 100.0
+	var head_size := 0.04 * s
+	var head_dist := 0.15 * s
+	var arrow_body_len := head_dist - (head_size * 0.5)
+
+	var rays_mm := _vis_rays_mmi.multimesh
+	var endpoints_mm := _vis_endpoints_mmi.multimesh
+	var hit_spheres_mm := _vis_hit_spheres_mmi.multimesh
+	var arrow_bodies_mm := _vis_arrow_bodies_mmi.multimesh
+	var arrow_heads_mm := _vis_arrow_heads_mmi.multimesh
+
+	var zero_xf := Transform3D(Basis.from_scale(Vector3.ZERO), Vector3.ZERO)
+	var has_results := collision_points.size() == count
+
+	for ry in gy:
+		for rx in gx:
+			var idx := ry * gx + rx
+			var endpoints := _compute_ray_view_endpoints(
+				rx, ry, grid_size, is_persp, sensor_size, fov, cam_far
+			)
+			var start_local := endpoints[0]
+			var end_local := endpoints[1]
+			var hit := has_results and collision_hits[idx] != 0
+			var col := ray_hit_color if hit else ray_color
+
+			# Ray cylinder from start_local to end_local (CylinderMesh top is +Y -> start_local, bottom is -Y -> end_local).
+			var ray_vec := start_local - end_local
+			var ray_len := maxf(ray_vec.length(), 0.0001)
+			var ray_basis := _basis_align_y(ray_vec).scaled_local(Vector3(1.0, ray_len, 1.0))
+			var ray_mid := (start_local + end_local) * 0.5
+			rays_mm.set_instance_transform(idx, Transform3D(ray_basis, ray_mid))
+			rays_mm.set_instance_color(idx, col)
+
+			# Start and end spheres.
+			endpoints_mm.set_instance_transform(idx * 2, Transform3D(Basis.IDENTITY, start_local))
+			endpoints_mm.set_instance_color(idx * 2, col)
+			endpoints_mm.set_instance_transform(idx * 2 + 1, Transform3D(Basis.IDENTITY, end_local))
+			endpoints_mm.set_instance_color(idx * 2 + 1, col)
+
+			# Normal arrow (only shown on hit for multi-ray grids; for 1x1 also shown at ray tip like original).
+			var draw_arrow := show_normal_arrows and (hit or count == 1)
+			if draw_arrow:
+				var hit_local := (cam_inv_xf * collision_points[idx]) if (has_results and hit) else end_local
+				var arrow_dir_local: Vector3
+				if hit and has_results and collision_normals[idx].length_squared() > 1e-6:
+					arrow_dir_local = (cam_inv_basis * collision_normals[idx]).normalized()
+				else:
+					arrow_dir_local = (end_local - start_local).normalized()
+
+				var ptr_col := collision_colors[idx] if (pointer_use_hit_color and hit and has_results) else pointer_color
+				var arrow_basis := _basis_align_y(arrow_dir_local)
+				hit_spheres_mm.set_instance_transform(idx, Transform3D(Basis.IDENTITY, hit_local))
+				hit_spheres_mm.set_instance_color(idx, ptr_col)
+
+				arrow_bodies_mm.set_instance_transform(
+					idx,
+					Transform3D(arrow_basis, hit_local + arrow_dir_local * (arrow_body_len * 0.5))
+				)
+				arrow_bodies_mm.set_instance_color(idx, ptr_col)
+
+				arrow_heads_mm.set_instance_transform(
+					idx,
+					Transform3D(arrow_basis, hit_local + arrow_dir_local * head_dist)
+				)
+				arrow_heads_mm.set_instance_color(idx, ptr_col)
+			else:
+				hit_spheres_mm.set_instance_transform(idx, zero_xf)
+				arrow_bodies_mm.set_instance_transform(idx, zero_xf)
+				arrow_heads_mm.set_instance_transform(idx, zero_xf)
+
+#endregion
