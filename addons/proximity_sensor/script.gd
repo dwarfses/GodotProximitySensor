@@ -18,7 +18,16 @@ signal collision_updated(
 	colliding: bool
 )
 signal grid_updated
+signal collision_blanket_updated(faces: PackedVector3Array)
 signal _readback_completed
+
+enum CollisionBlanketMode {
+	## Watertight normal-curved triangle mesh connecting every 2x2 ray cell through a tangent-projected center.
+	PER_VERTEX = 0,
+	## Single connected watertight square-face mesh centered on each ray hit point,
+	## driven by each hit's position and surface normal (works even for 1x1).
+	PER_FACE = 1,
+}
 
 enum ProjectionMode {
 	## Parallel rays arranged in a rectangular grid of width/height `sensor_size`.
@@ -48,6 +57,8 @@ const _CAMERA_NEAR: float = 0.005
 const _MIN_TARGET_LENGTH: float = 0.0001
 const _MAX_GRID_DIM: int = 64
 const _TILE_SIZE: int = 3
+const _DEFAULT_ORTHO_SENSOR_SIZE: float = 2.5
+const _DEFAULT_PERSP_SENSOR_SIZE: float = 0.005
 
 const _OVERLAY_SHADER: Shader = preload("overlay.gdshader")
 const _CONE_OUTLINE_SHADER_CODE: String = """shader_type spatial;
@@ -106,7 +117,15 @@ static var _shared_compat_quad: QuadMesh
 
 @export var projection_mode: ProjectionMode = ProjectionMode.ORTHOGONAL:
 	set(value):
+		if projection_mode == value:
+			return
 		projection_mode = value
+		sensor_size = (
+			_DEFAULT_PERSP_SENSOR_SIZE
+			if projection_mode == ProjectionMode.PERSPECTIVE
+			else _DEFAULT_ORTHO_SENSOR_SIZE
+		)
+		notify_property_list_changed()
 		if is_node_ready():
 			_update_viewport_and_projection()
 			_sync_camera_transform()
@@ -114,8 +133,8 @@ static var _shared_compat_quad: QuadMesh
 				_update_visualization()
 
 ## Width/height of the orthogonal ray footprint in meters (primary axis when grid_size is non-square).
-## Keep small (e.g. 0.005) for a 1x1 single ray; increase (e.g. 2.0) for multi-ray parallel grids.
-@export_range(0.0005, 100.0, 0.005, "or_greater", "suffix:m") var sensor_size: float = 0.005:
+## Shown in ORTHOGONAL mode (defaults to 2.5 m). Hidden and reset to 0.005 m in PERSPECTIVE mode.
+@export_range(0.0005, 100.0, 0.005, "or_greater", "suffix:m") var sensor_size: float = _DEFAULT_ORTHO_SENSOR_SIZE:
 	set(value):
 		sensor_size = maxf(value, 0.0005)
 		if is_node_ready():
@@ -123,7 +142,7 @@ static var _shared_compat_quad: QuadMesh
 			if _is_vis:
 				_update_visualization()
 
-## Field of view in degrees when projection_mode is PERSPECTIVE.
+## Field of view in degrees (shown only when projection_mode is PERSPECTIVE).
 @export_range(1.0, 170.0, 0.5, "suffix:°") var fov: float = 60.0:
 	set(value):
 		fov = clampf(value, 1.0, 170.0)
@@ -155,8 +174,62 @@ static var _shared_compat_quad: QuadMesh
 		if _sub_viewport != null:
 			_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
 
+@export_group("Collision Blanket")
+## Generates a dynamic world-space StaticBody3D ConcavePolygonShape3D "Collision Blanket" draped over ray hits.
+## Updated after each physics step (post-physics deferred) so rolling bodies stay stable without "carpet-pull" impulses.
+@export var generate_collision_blanket: bool = false:
+	set(value):
+		generate_collision_blanket = value
+		if is_node_ready():
+			_refresh_collision_blanket_state()
+
+@export var collision_blanket_mode: CollisionBlanketMode = CollisionBlanketMode.PER_VERTEX:
+	set(value):
+		collision_blanket_mode = value
+		if is_node_ready():
+			_sync_compositor_blanket_settings()
+			if generate_collision_blanket:
+				_has_pending_gpu_blanket = false
+				_collision_blanket_dirty = true
+
+## Physics collision_layer assigned to the generated Collision Blanket StaticBody3D.
+@export_flags_3d_physics var collision_blanket_layer: int = 1:
+	set(value):
+		collision_blanket_layer = value
+		if _blanket_body != null:
+			_blanket_body.collision_layer = collision_blanket_layer
+
+## Physics collision_mask assigned to the generated Collision Blanket StaticBody3D (also used to wake sleeping RigidBody3Ds).
+@export_flags_3d_physics var collision_blanket_mask: int = 1:
+	set(value):
+		collision_blanket_mask = value
+		if _blanket_body != null:
+			_blanket_body.collision_mask = collision_blanket_mask
+
+@export var collision_blanket_physics_material: PhysicsMaterial:
+	set(value):
+		collision_blanket_physics_material = value
+		if _blanket_body != null:
+			_blanket_body.physics_material_override = collision_blanket_physics_material
+
+## Maximum allowed triangle edge length in meters (0.0 = connect all hitting rays without filtering).
+@export_range(0.0, 50.0, 0.05, "or_greater", "suffix:m") var collision_blanket_max_edge_length: float = 0.0:
+	set(value):
+		collision_blanket_max_edge_length = maxf(value, 0.0)
+		if is_node_ready():
+			_sync_compositor_blanket_settings()
+			if generate_collision_blanket:
+				_has_pending_gpu_blanket = false
+				_collision_blanket_dirty = true
+
+@export var collision_blanket_backface: bool = false:
+	set(value):
+		collision_blanket_backface = value
+		if _blanket_shape != null:
+			_blanket_shape.backface_collision = collision_blanket_backface
+
 @export_group("Debug Visualizer")
-@export_enum("Always", "Editor&Debug(Visible Collision Shapes)", "Editor", "Disabled") var Visualize: int = VISUALIZE_EDITOR_AND_DEBUG:
+@export_enum("Always", "Editor&Debug(Visible Collision Shapes)", "Editor", "Disabled") var Visualize: int = VISUALIZE_EDITOR:
 	set(value):
 		Visualize = value
 		if is_node_ready():
@@ -174,6 +247,13 @@ static var _shared_compat_quad: QuadMesh
 		show_normal_arrows = value
 		if is_node_ready() and _is_vis:
 			_update_visualization()
+
+## Renders a wireframe overlay of the generated Collision Blanket (only active when `generate_collision_blanket` is enabled).
+@export var show_collision_blanket: bool = true:
+	set(value):
+		show_collision_blanket = value
+		if is_node_ready():
+			_refresh_collision_blanket_state()
 
 ## When enabled, pointer arrows and hit spheres match the detected collision color (with a black outline for contrast).
 @export var pointer_use_hit_color: bool = true:
@@ -207,6 +287,12 @@ static var _shared_compat_quad: QuadMesh
 		if is_node_ready() and _is_vis:
 			_update_visualization()
 
+@export_color_no_alpha var collision_blanket_color: Color = Color(0.15, 0.95, 0.55):
+	set(value):
+		collision_blanket_color = value
+		if _vis_blanket_wire_mat != null:
+			_vis_blanket_wire_mat.albedo_color = collision_blanket_color
+
 # Single-ray (center ray) latest results — 100% backward compatible.
 var last_collision_point: Vector3 = Vector3.ZERO
 var last_collision_color: Color = Color.BLACK
@@ -237,7 +323,7 @@ var _compat_cam_transform: Transform3D = Transform3D.IDENTITY
 var _compat_grid_size: Vector2i = Vector2i.ONE
 var _compat_is_perspective: bool = false
 var _compat_cam_far: float = 1.005
-var _compat_sensor_size: float = 0.005
+var _compat_sensor_size: float = _DEFAULT_ORTHO_SENSOR_SIZE
 var _compat_fov: float = 60.0
 
 # Batched GPU-instanced MultiMesh debug visualization
@@ -258,6 +344,44 @@ var _vis_cone_mat: StandardMaterial3D
 var _vis_cone_outline_mat: ShaderMaterial
 var _is_vis: bool = false
 
+# Dynamic post-physics Collision Blanket resources (stationary world-space StaticBody3D)
+var _blanket_body: StaticBody3D
+var _blanket_shape_node: CollisionShape3D
+var _blanket_shape: ConcavePolygonShape3D
+var _blanket_faces: PackedVector3Array = PackedVector3Array()
+var _pending_gpu_faces: PackedVector3Array = PackedVector3Array()
+var _pending_gpu_edges: PackedVector3Array = PackedVector3Array()
+var _has_pending_gpu_blanket: bool = false
+var _collision_blanket_dirty: bool = false
+var _collision_blanket_update_queued: bool = false
+var _last_blanket_checksum: float = NAN
+var _wake_box: BoxShape3D
+var _wake_query: PhysicsShapeQueryParameters3D
+var _vis_blanket_wire_mi: MeshInstance3D
+var _vis_blanket_wire_mesh: ArrayMesh
+var _vis_blanket_wire_mat: StandardMaterial3D
+
+
+func _validate_property(property: Dictionary) -> void:
+	if property.name == &"fov" and projection_mode == ProjectionMode.ORTHOGONAL:
+		property.usage &= ~PROPERTY_USAGE_EDITOR
+	elif property.name == &"sensor_size" and projection_mode == ProjectionMode.PERSPECTIVE:
+		property.usage &= ~PROPERTY_USAGE_EDITOR
+
+
+func _property_can_revert(property: StringName) -> bool:
+	return property == &"sensor_size"
+
+
+func _property_get_revert(property: StringName) -> Variant:
+	if property == &"sensor_size":
+		return (
+			_DEFAULT_PERSP_SENSOR_SIZE
+			if projection_mode == ProjectionMode.PERSPECTIVE
+			else _DEFAULT_ORTHO_SENSOR_SIZE
+		)
+	return null
+
 
 func _ready() -> void:
 	_resize_result_arrays()
@@ -266,6 +390,7 @@ func _ready() -> void:
 	_update_viewport_and_projection()
 	_sync_camera_transform()
 	_refresh_visualization_state()
+	_refresh_collision_blanket_state()
 	_apply_enabled_state()
 
 
@@ -294,6 +419,16 @@ func _process(delta: float) -> void:
 			return
 		_elapsed_since_update = fmod(_elapsed_since_update, update_interval)
 	_trigger_capture(false)
+
+
+func _physics_process(_delta: float) -> void:
+	# Runs right after PhysicsServer3D.step() has calculated the current physics tick.
+	# Deferring the shape swap to the end of the physics frame ensures rolling bodies
+	# experience pure static geometry without mid-step depenetration spikes or carpet-pull impulses.
+	if _collision_blanket_dirty and not _collision_blanket_update_queued:
+		_collision_blanket_dirty = false
+		_collision_blanket_update_queued = true
+		call_deferred(&"_apply_collision_blanket_update")
 
 
 #region Setup
@@ -382,10 +517,25 @@ func _attach_compositor_effect() -> void:
 	_compositor_effect.grid_size = grid_size
 	_compositor_effect.is_perspective = (projection_mode == ProjectionMode.PERSPECTIVE)
 	_compositor_effect.cam_near = _CAMERA_NEAR
+	_compositor_effect.sensor_size = sensor_size
+	_compositor_effect.fov_deg = fov
 	_compositor_effect.result_callback = _on_rd_readback
+	_sync_compositor_blanket_settings()
 	var comp := Compositor.new()
 	comp.compositor_effects = [_compositor_effect]
 	_camera_3d.compositor = comp
+
+
+func _sync_compositor_blanket_settings() -> void:
+	if _compositor_effect == null:
+		return
+	var want_wire := generate_collision_blanket and show_collision_blanket and _should_visualize()
+	_compositor_effect.build_blanket = generate_collision_blanket
+	_compositor_effect.blanket_per_face = (collision_blanket_mode == CollisionBlanketMode.PER_FACE)
+	_compositor_effect.blanket_collect_edges = want_wire
+	_compositor_effect.blanket_max_edge_length = collision_blanket_max_edge_length
+	_compositor_effect.sensor_size = sensor_size
+	_compositor_effect.fov_deg = fov
 
 
 func _setup_compat_overlay() -> void:
@@ -429,6 +579,8 @@ func _update_viewport_and_projection() -> void:
 		_compositor_effect.grid_size = grid_size
 		_compositor_effect.is_perspective = is_persp
 		_compositor_effect.cam_near = _CAMERA_NEAR
+		_compositor_effect.sensor_size = sensor_size
+		_compositor_effect.fov_deg = fov
 	if _overlay_material != null:
 		_overlay_material.set_shader_parameter(&"expected_vp_size", Vector2(vp_size))
 
@@ -572,42 +724,49 @@ func _apply_empty_results() -> void:
 	_finalize_grid_update()
 
 
-func _on_rd_readback(bytes: PackedByteArray, cam_transform: Transform3D, active_grid: Vector2i, _persp: bool) -> void:
+func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dictionary) -> void:
 	if not is_inside_tree():
 		return
 	if active_grid != grid_size:
 		return # Discard stale frame from before grid_size changed.
 
-	var count := active_grid.x * active_grid.y
-	if bytes.size() < count * ProximitySensorCompositorEffect.BYTES_PER_RAY:
+	var n: int = layout["n"]
+	if bytes.size() < int(layout["total_bytes"]):
 		return
-	if collision_points.size() != count:
-		_resize_result_arrays()
 
-	var floats := bytes.to_float32_array()
-	var cam_basis := cam_transform.basis
-	var stride := ProximitySensorCompositorEffect.FLOATS_PER_RAY
+	# Zero-loop C++ bulk unpack directly from GPU Struct-of-Arrays output buffer.
+	var off_pts := int(layout["off_pts"]) * 4
+	var off_nrm := int(layout["off_nrm"]) * 4
+	var off_col := int(layout["off_col"]) * 4
+	var off_dist := int(layout["off_dist"]) * 4
+	var off_hits := int(layout["off_hits"]) * 4
 
-	for i in count:
-		var base := i * stride
-		var view_pos := Vector3(floats[base], floats[base + 1], floats[base + 2])
-		var hit := floats[base + 3] > 0.5
-		var dist := floats[base + 7]
+	collision_points = bytes.slice(off_pts, off_pts + n * 12).to_vector3_array()
+	collision_normals = bytes.slice(off_nrm, off_nrm + n * 12).to_vector3_array()
+	collision_colors = bytes.slice(off_col, off_col + n * 16).to_color_array()
+	collision_distances = bytes.slice(off_dist, off_dist + n * 4).to_float32_array()
+	collision_hits = bytes.slice(off_hits, off_hits + n)
 
-		collision_points[i] = cam_transform * view_pos
-		collision_distances[i] = dist
-		collision_hits[i] = 1 if hit else 0
-
-		if hit:
-			var view_n := Vector3(floats[base + 4], floats[base + 5], floats[base + 6])
-			collision_normals[i] = (cam_basis * view_n).normalized()
-			var r := clampf(floats[base + 8], 0.0, 1.0)
-			var g := clampf(floats[base + 9], 0.0, 1.0)
-			var b := clampf(floats[base + 10], 0.0, 1.0)
-			collision_colors[i] = Color(r, g, b, 1.0).linear_to_srgb()
+	if layout["want_blanket"]:
+		var tri_count := mini(bytes.decode_u32(0), int(layout["max_tris"]))
+		var off_faces := int(layout["off_faces"]) * 4
+		if tri_count > 0:
+			_pending_gpu_faces = bytes.slice(off_faces, off_faces + tri_count * 36).to_vector3_array()
 		else:
-			collision_normals[i] = Vector3.ZERO
-			collision_colors[i] = Color.BLACK
+			_pending_gpu_faces = PackedVector3Array()
+
+		if layout["want_edges"]:
+			var edge_verts := mini(bytes.decode_u32(4), int(layout["max_edge_verts"]))
+			var off_edges := int(layout["off_edges"]) * 4
+			if edge_verts >= 2:
+				_pending_gpu_edges = bytes.slice(off_edges, off_edges + edge_verts * 12).to_vector3_array()
+			else:
+				_pending_gpu_edges = PackedVector3Array()
+		else:
+			_pending_gpu_edges = PackedVector3Array()
+		_has_pending_gpu_blanket = true
+	else:
+		_has_pending_gpu_blanket = false
 
 	_finalize_grid_update()
 
@@ -711,6 +870,9 @@ func _finalize_grid_update() -> void:
 
 	if _is_vis:
 		_update_visualization()
+
+	if generate_collision_blanket:
+		_collision_blanket_dirty = true
 
 	collision_updated.emit(
 		last_collision_point,
@@ -858,6 +1020,219 @@ func get_closest_hit_index() -> int:
 			best_idx = i
 	return best_idx
 
+
+## Returns the generated stationary StaticBody3D when `generate_collision_blanket` is enabled.
+func get_collision_blanket_body() -> StaticBody3D:
+	return _blanket_body
+
+
+## Returns the generated ConcavePolygonShape3D when `generate_collision_blanket` is enabled.
+func get_collision_blanket_shape() -> ConcavePolygonShape3D:
+	return _blanket_shape
+
+
+## Returns the latest triangle faces array built for the Collision Blanket.
+func get_collision_blanket_faces() -> PackedVector3Array:
+	return _blanket_faces
+
+#endregion
+
+
+#region Collision Blanket (Post-Physics Update)
+
+func _refresh_collision_blanket_state() -> void:
+	if generate_collision_blanket:
+		if _blanket_body == null:
+			_setup_collision_blanket_body()
+	else:
+		_teardown_collision_blanket_body()
+
+	var want_wire := generate_collision_blanket and show_collision_blanket and _should_visualize()
+	if want_wire:
+		if _vis_blanket_wire_mi == null:
+			_setup_collision_blanket_wireframe()
+	else:
+		_teardown_collision_blanket_wireframe()
+
+	set_physics_process(generate_collision_blanket)
+	_sync_compositor_blanket_settings()
+	if generate_collision_blanket:
+		_has_pending_gpu_blanket = false
+		_collision_blanket_dirty = true
+	else:
+		_has_pending_gpu_blanket = false
+		_pending_gpu_faces = PackedVector3Array()
+		_pending_gpu_edges = PackedVector3Array()
+		_collision_blanket_dirty = false
+		_last_blanket_checksum = NAN
+
+
+func _setup_collision_blanket_body() -> void:
+	# Clean up any stale body left behind by an editor @tool hot-reload.
+	for child in get_children(true):
+		if child is StaticBody3D and child.has_meta(&"_proximity_sensor_blanket_body"):
+			child.queue_free()
+
+	_blanket_shape = ConcavePolygonShape3D.new()
+	_blanket_shape.backface_collision = collision_blanket_backface
+
+	_blanket_shape_node = CollisionShape3D.new()
+	_blanket_shape_node.shape = _blanket_shape
+
+	_blanket_body = StaticBody3D.new()
+	_blanket_body.set_meta(&"_proximity_sensor_blanket_body", true)
+	# Pin at stationary world origin so moving the sensor never pulls the surface under bodies.
+	_blanket_body.top_level = true
+	_blanket_body.constant_linear_velocity = Vector3.ZERO
+	_blanket_body.constant_angular_velocity = Vector3.ZERO
+	_blanket_body.collision_layer = collision_blanket_layer
+	_blanket_body.collision_mask = collision_blanket_mask
+	_blanket_body.physics_material_override = collision_blanket_physics_material
+	_blanket_body.add_child(_blanket_shape_node)
+	add_child(_blanket_body, false, Node.INTERNAL_MODE_BACK)
+	_blanket_body.global_transform = Transform3D.IDENTITY
+
+
+func _teardown_collision_blanket_body() -> void:
+	if is_instance_valid(_blanket_body):
+		_blanket_body.queue_free()
+	_blanket_body = null
+	_blanket_shape_node = null
+	_blanket_shape = null
+	_blanket_faces = PackedVector3Array()
+
+
+func _setup_collision_blanket_wireframe() -> void:
+	for child in get_children(true):
+		if child is MeshInstance3D and child.has_meta(&"_proximity_sensor_blanket_wire"):
+			child.queue_free()
+
+	_vis_blanket_wire_mat = StandardMaterial3D.new()
+	_vis_blanket_wire_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_vis_blanket_wire_mat.albedo_color = collision_blanket_color
+	_vis_blanket_wire_mat.disable_fog = true
+	_vis_blanket_wire_mat.disable_receive_shadows = true
+
+	_vis_blanket_wire_mesh = ArrayMesh.new()
+	_vis_blanket_wire_mi = MeshInstance3D.new()
+	_vis_blanket_wire_mi.set_meta(&"_proximity_sensor_blanket_wire", true)
+	_vis_blanket_wire_mi.top_level = true
+	_vis_blanket_wire_mi.mesh = _vis_blanket_wire_mesh
+	_vis_blanket_wire_mi.material_override = _vis_blanket_wire_mat
+	_vis_blanket_wire_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_vis_blanket_wire_mi.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	_vis_blanket_wire_mi.extra_cull_margin = 16384.0
+	_vis_blanket_wire_mi.layers = 1 << (visualization_layer - 1)
+	add_child(_vis_blanket_wire_mi, false, Node.INTERNAL_MODE_BACK)
+	_vis_blanket_wire_mi.global_transform = Transform3D.IDENTITY
+
+
+func _teardown_collision_blanket_wireframe() -> void:
+	if is_instance_valid(_vis_blanket_wire_mi):
+		_vis_blanket_wire_mi.queue_free()
+	_vis_blanket_wire_mi = null
+	_vis_blanket_wire_mesh = null
+	_vis_blanket_wire_mat = null
+
+
+func _apply_collision_blanket_update() -> void:
+	_collision_blanket_update_queued = false
+	if not is_inside_tree() or not generate_collision_blanket or _blanket_shape == null:
+		return
+	var want_wire := show_collision_blanket and _vis_blanket_wire_mesh != null
+
+	var faces: PackedVector3Array
+	var edges: PackedVector3Array
+	if _use_rd_backend and _has_pending_gpu_blanket:
+		# Zero-loop path: triangles & edges were already built and compacted on the GPU!
+		faces = _pending_gpu_faces
+		edges = _pending_gpu_edges
+	else:
+		# Compatibility (OpenGL) fallback (or first frame after toggling settings).
+		var dominant_grid := float(maxi(grid_size.x, grid_size.y))
+		var base_cell_size := maxf(sensor_size / dominant_grid, 0.02)
+		var cam_basis := _camera_3d.global_basis if _camera_3d != null else global_basis
+		var is_persp := (projection_mode == ProjectionMode.PERSPECTIVE)
+		var built := ProximitySensorCollisionBlanket.build(
+			grid_size,
+			collision_points,
+			collision_normals,
+			collision_hits,
+			-_ray_direction,
+			collision_blanket_mode,
+			collision_blanket_max_edge_length,
+			want_wire,
+			cam_basis,
+			base_cell_size,
+			is_persp,
+			collision_distances,
+			fov
+		)
+		faces = built["faces"]
+		edges = built["edges"]
+
+	_blanket_faces = faces
+
+	# Keep StaticBody3D pinned at world identity and update faces only.
+	_blanket_body.global_transform = Transform3D.IDENTITY
+	_blanket_shape.set_faces(faces)
+	if not Engine.is_editor_hint() and faces.size() >= 3:
+		_wake_overlapping_bodies_if_changed(faces)
+	collision_blanket_updated.emit(faces)
+
+	if want_wire:
+		_vis_blanket_wire_mi.global_transform = Transform3D.IDENTITY
+		_vis_blanket_wire_mesh.clear_surfaces()
+		if edges.size() >= 2:
+			var arrays := []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = edges
+			_vis_blanket_wire_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+
+
+func _wake_overlapping_bodies_if_changed(faces: PackedVector3Array) -> void:
+	var min_v := faces[0]
+	var max_v := faces[0]
+	var checksum := 0.0
+	var step := maxi(faces.size() / 32, 1)
+	var i := 0
+	while i < faces.size():
+		var v := faces[i]
+		min_v = min_v.min(v)
+		max_v = max_v.max(v)
+		checksum += v.x * 0.31 + v.y * 1.73 + v.z * 0.59
+		i += step
+	var last_v := faces[faces.size() - 1]
+	min_v = min_v.min(last_v)
+	max_v = max_v.max(last_v)
+
+	if not is_nan(_last_blanket_checksum) and absf(checksum - _last_blanket_checksum) < 1e-4:
+		return
+	_last_blanket_checksum = checksum
+
+	var world := get_world_3d()
+	if world == null or world.direct_space_state == null:
+		return
+	if _wake_box == null:
+		_wake_box = BoxShape3D.new()
+		_wake_query = PhysicsShapeQueryParameters3D.new()
+		_wake_query.shape = _wake_box
+		_wake_query.collide_with_bodies = true
+		_wake_query.collide_with_areas = false
+
+	var extents := (max_v - min_v) + Vector3(0.6, 1.0, 0.6)
+	var center := (min_v + max_v) * 0.5
+	_wake_box.size = extents
+	_wake_query.transform = Transform3D(Basis.IDENTITY, center)
+	_wake_query.collision_mask = collision_blanket_mask
+	_wake_query.exclude = [_blanket_body.get_rid()]
+
+	var hits := world.direct_space_state.intersect_shape(_wake_query, 32)
+	for hit in hits:
+		var body: Object = hit["collider"]
+		if body is RigidBody3D and body.sleeping:
+			body.sleeping = false
+
 #endregion
 
 
@@ -883,6 +1258,8 @@ func _refresh_visualization_state() -> void:
 		if _is_vis:
 			_disable_visualization()
 	_update_camera_cull_mask()
+	if show_collision_blanket:
+		_refresh_collision_blanket_state()
 
 
 func _disable_visualization() -> void:
@@ -1038,9 +1415,11 @@ func _update_visualization_thickness() -> void:
 
 
 func _update_visualization_layers() -> void:
+	var bit := 1 << (visualization_layer - 1)
+	if _vis_blanket_wire_mi != null:
+		_vis_blanket_wire_mi.layers = bit
 	if not _is_vis:
 		return
-	var bit := 1 << (visualization_layer - 1)
 	_vis_rays_mmi.layers = bit
 	_vis_endpoints_mmi.layers = bit
 	_vis_hit_spheres_mmi.layers = bit
