@@ -42,7 +42,7 @@ static func build(
 	var gx := grid_size.x
 	var gy := grid_size.y
 	var count := gx * gy
-	if gx < 1 or gy < 1 or points.size() < count or hits.size() < count:
+	if gx < 1 or gy < 1 or points.size() < count or normals.size() < count or hits.size() < count:
 		return { "faces": faces, "edges": edges }
 
 	var ref_fallback := fallback_normal.normalized() if fallback_normal.length_squared() > 1e-6 else Vector3.UP

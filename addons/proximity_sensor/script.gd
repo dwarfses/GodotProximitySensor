@@ -8,7 +8,7 @@ extends Node3D
 ## Supports single-ray (1x1) and tiled multi-ray grids (WxH, orthogonal or perspective)
 ## from a single camera/SubViewport in one GPU render pass. Uses a zero-stall
 ## RenderingDevice compute CompositorEffect with async readback on Forward+ and
-## Forward Mobile (Godot 4.3–4.8+), with an automatic Compatibility (OpenGL) fallback.
+## Forward Mobile (Godot 4.4–4.8+), with an automatic Compatibility (OpenGL) fallback.
 
 signal collision_updated(
 	collision_point: Vector3,
@@ -461,6 +461,17 @@ func _resize_result_arrays() -> void:
 	collision_distances.resize(count)
 	collision_hits.resize(count)
 	collision_hits.fill(0)
+	# resize() preserves the old prefix even when the grid aspect changes.
+	collision_points.fill(Vector3.ZERO)
+	collision_normals.fill(Vector3.ZERO)
+	collision_colors.fill(Color.BLACK)
+	collision_distances.fill(0.0)
+	last_is_colliding = false
+	last_collision_point = Vector3.ZERO
+	last_collision_normal = Vector3.ZERO
+	last_collision_color = Color.BLACK
+	last_distance = 0.0
+	_invalidate_blanket()
 	_arrays_initialized = true
 
 
@@ -492,7 +503,7 @@ func _setup_subviewport_and_camera() -> void:
 	_sub_viewport.positional_shadow_atlas_quad_3 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
 	_sub_viewport.use_occlusion_culling = true
 	# Use linear RGBA16F on Forward+/Mobile (avoids Mobile's 10-bit 0.5x luminance scaling);
-	# use standard RGBA8 on Compatibility for exact 18-bit error-tolerant channel packing.
+	# use standard RGBA8 on Compatibility for exact 24-bit error-tolerant channel packing.
 	_sub_viewport.use_hdr_2d = _use_rd_backend
 	_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
 	add_child(_sub_viewport, false, Node.INTERNAL_MODE_BACK)
@@ -585,8 +596,13 @@ func _update_viewport_and_projection() -> void:
 		_overlay_material.set_shader_parameter(&"expected_vp_size", Vector2(vp_size))
 
 
+func _can_render() -> bool:
+	# The headless dummy renderer never emits frame_post_draw.
+	return _use_rd_backend or DisplayServer.get_name() != "headless"
+
+
 func _apply_enabled_state() -> void:
-	set_process(enabled)
+	set_process(enabled and _can_render())
 	if not enabled and _sub_viewport != null:
 		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	if _compositor_effect != null:
@@ -711,7 +727,16 @@ func _trigger_capture(priority: bool) -> void:
 		RenderingServer.frame_post_draw.connect(_on_compat_frame_post_draw, CONNECT_ONE_SHOT)
 
 
+func _invalidate_blanket() -> void:
+	_has_pending_gpu_blanket = false
+	_pending_gpu_faces = PackedVector3Array()
+	_pending_gpu_edges = PackedVector3Array()
+	_collision_blanket_dirty = generate_collision_blanket
+	_last_blanket_checksum = NAN
+
+
 func _apply_empty_results() -> void:
+	_invalidate_blanket()
 	var count := grid_size.x * grid_size.y
 	if collision_points.size() != count:
 		_resize_result_arrays()
@@ -897,7 +922,7 @@ func cast() -> Array:
 		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
 	if not is_node_ready():
 		await ready
-	if not _sync_camera_transform():
+	if not _sync_camera_transform() or not _can_render():
 		_apply_empty_results()
 		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
 
@@ -910,11 +935,11 @@ func cast() -> Array:
 func cast_all() -> Dictionary:
 	await cast()
 	return {
-		"points": collision_points,
-		"normals": collision_normals,
-		"colors": collision_colors,
-		"distances": collision_distances,
-		"hits": collision_hits,
+		"points": collision_points.duplicate(),
+		"normals": collision_normals.duplicate(),
+		"colors": collision_colors.duplicate(),
+		"distances": collision_distances.duplicate(),
+		"hits": collision_hits.duplicate(),
 		"grid_size": grid_size,
 	}
 
@@ -1056,15 +1081,7 @@ func _refresh_collision_blanket_state() -> void:
 
 	set_physics_process(generate_collision_blanket)
 	_sync_compositor_blanket_settings()
-	if generate_collision_blanket:
-		_has_pending_gpu_blanket = false
-		_collision_blanket_dirty = true
-	else:
-		_has_pending_gpu_blanket = false
-		_pending_gpu_faces = PackedVector3Array()
-		_pending_gpu_edges = PackedVector3Array()
-		_collision_blanket_dirty = false
-		_last_blanket_checksum = NAN
+	_invalidate_blanket()
 
 
 func _setup_collision_blanket_body() -> void:

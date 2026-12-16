@@ -1,0 +1,101 @@
+extends SceneTree
+
+var failures := 0
+
+func check(ok: bool, description: String) -> void:
+	if not ok:
+		failures += 1
+		printerr("FAIL ", description)
+
+
+func _initialize() -> void:
+	create_timer(15.0).timeout.connect(_timeout)
+	run.call_deferred()
+
+
+func _timeout() -> void:
+	printerr("FAIL sensor capture timed out")
+	quit(1)
+
+
+func run() -> void:
+	var sensor := ProximitySensor.new()
+	sensor.enabled = false
+	sensor.grid_size = Vector2i(0, 100)
+	check(sensor.grid_size == Vector2i(1, 64), "grid limits")
+	sensor.grid_size = Vector2i(3, 1)
+	sensor.generate_collision_blanket = true
+	root.add_child(sensor)
+
+	# Feed the same packed data layout as a GPU readback, including a partial hit word.
+	var layout := ProximitySensorCompositorEffect._compute_buffer_layout(sensor.grid_size, true, false)
+	var data := PackedByteArray()
+	data.resize(layout.total_bytes)
+	data.encode_u32(0, 1)
+	data.encode_float(layout.off_faces * 4 + 12, 1.0)
+	data.encode_float(layout.off_faces * 4 + 32, 1.0)
+	data.encode_float(layout.off_dist * 4 + 4, 0.5)
+	data[layout.off_hits * 4 + 1] = 1
+	sensor._on_rd_readback(data, sensor.grid_size, layout)
+	check(sensor.last_is_colliding and sensor.last_distance == 0.5, "center readback")
+	check(sensor.get_closest_hit_index() == 1, "nearest hit")
+	sensor._on_rd_readback(data, Vector2i.ONE, layout)
+	check(sensor.last_is_colliding, "discard stale grid")
+	sensor.grid_size = Vector2i.ONE
+	check(not sensor.last_is_colliding and sensor.last_distance == 0.0, "resize clears center")
+	check(not sensor._has_pending_gpu_blanket, "resize discards obsolete triangles")
+
+	sensor.target_position = Vector3.ZERO
+	sensor.position = Vector3.RIGHT
+	var snapshot := await sensor.cast_all()
+	sensor.position = Vector3.UP
+	await sensor.cast()
+	check(snapshot.points[0] == Vector3.RIGHT, "previous snapshot survives next cast")
+	snapshot.hits[0] = 1
+	check(sensor.collision_hits[0] == 0, "snapshot edits are isolated")
+	sensor._on_rd_readback(data, Vector2i(3, 1), layout)
+	check(sensor.collision_hits.size() == 1, "late readback ignored")
+	sensor.target_position = Vector3.DOWN
+	await sensor.cast()
+	check(not sensor.last_is_colliding, "empty scene returns a miss")
+	if DisplayServer.get_name() != "headless":
+		await check_rendered_plane(sensor)
+	sensor.free()
+
+	var points := PackedVector3Array([Vector3.ZERO, Vector3.RIGHT, Vector3.BACK, Vector3.RIGHT + Vector3.BACK])
+	var normals := PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP])
+	var hits := PackedByteArray([1, 1, 1, 1])
+	var blanket := ProximitySensorCollisionBlanket
+	var mesh := blanket.build(Vector2i(2, 2), points, normals, hits, Vector3.UP)
+	check(mesh.faces.size() == 12, "four triangles per cell")
+	for i in range(0, mesh.faces.size(), 3):
+		var a: Vector3 = mesh.faces[i]
+		var b: Vector3 = mesh.faces[i + 1]
+		var c: Vector3 = mesh.faces[i + 2]
+		check((c - a).cross(b - a).y > 0, "front face points up")
+	mesh = blanket.build(Vector2i(2, 2), points, normals, hits, Vector3.UP, blanket.Mode.PER_VERTEX, 0.1)
+	check(mesh.faces.is_empty(), "edge cutoff")
+	mesh = blanket.build(Vector2i.ONE, points, normals, hits, Vector3.UP, blanket.Mode.PER_FACE, 0.0, false, Basis(Vector3.RIGHT, -PI / 2))
+	check(mesh.faces.size() == 12, "single ray square")
+	mesh = blanket.build(Vector2i.ONE, points, PackedVector3Array(), hits, Vector3.UP, blanket.Mode.PER_FACE)
+	check(mesh.faces.is_empty(), "incomplete normals rejected")
+	print("Sensor test failures = ", failures)
+	quit(int(failures > 0))
+
+
+func check_rendered_plane(sensor: ProximitySensor) -> void:
+	var plane := MeshInstance3D.new()
+	var surface := PlaneMesh.new()
+	surface.size = Vector2(10, 10)
+	plane.mesh = surface
+	root.add_child(plane)
+	sensor.grid_size = Vector2i(3, 3)
+	sensor.target_position = Vector3.DOWN * 2.0
+	await RenderingServer.frame_post_draw
+	for mode in [ProximitySensor.ProjectionMode.ORTHOGONAL, ProximitySensor.ProjectionMode.PERSPECTIVE]:
+		sensor.projection_mode = mode
+		var grid := await sensor.cast_all()
+		check(grid.hits.count(1) == 9, "all nine rays hit plane")
+		check(absf(sensor.last_distance - 1.0) < 0.01, "plane one meter below sensor")
+		check(sensor.last_collision_normal.dot(Vector3.UP) > 0.98, "plane normal")
+	plane.free()

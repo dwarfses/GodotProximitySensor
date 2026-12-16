@@ -5,7 +5,7 @@ A GPU-based 3D proximity & multi-ray sensor addon for **Godot 4** that measures 
 Works on **vertex-displaced shaders** (water waves, scrolling terrain, foliage, cloth), alpha-cutout materials, MultiMeshes, and dense visual geometry across **Forward+**, **Forward Mobile**, and **Compatibility (OpenGL)**.
 
 <p align="center">
-  <img alt="GodotProximitySensor 6x6 multi-ray grid scanning scrolling vertex-displaced terrain" src="https://github.com/user-attachments/assets/47c02886-2450-419a-a521-3862e2d027fd" />
+  <img alt="GodotProximitySensor 8x8 multi-ray grid scanning scrolling vertex-displaced terrain" src="https://github.com/user-attachments/assets/47c02886-2450-419a-a521-3862e2d027fd" />
 </p>
 <p align="center">
   <em>A single <code>ProximitySensor</code> casting an 8×8 tiled ray grid over a scrolling vertex-displaced terrain shader</em>
@@ -14,7 +14,7 @@ Works on **vertex-displaced shaders** (water waves, scrolling terrain, foliage, 
 <img alt="endless_terrain_rolling_ball" src="https://github.com/user-attachments/assets/151e8842-6234-41ef-a96d-9250fb425535" />
 </p>
 <p align="center">
-  <em>A single <code>ProximitySensor</code> casting an 3×3 tiled ray grid over a endless vertex-displaced terrain shader (zero manual colliders) and generating a live <strong>Collision Blanket</strong> underneath a rolling <code>RigidBody3D</code> ball.</em>
+  <em>A single <code>ProximitySensor</code> casting a 3×3 tiled ray grid over an endless vertex-displaced terrain shader (zero manual colliders) and generating a live <strong>Collision Blanket</strong> underneath a rolling <code>RigidBody3D</code> ball.</em>
 </p>
 
 https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
@@ -65,11 +65,28 @@ Use CPU `RayCast3D` for instant gameplay hitscan and physics body identification
 
 ### Try the Included Demos
 
-Copy `demo/` into your project and press **F6** on either scene:
+Open this repository's `project.godot` in Godot 4.8 and press **F5** for the ball demo. If you installed the addon in another project, copy `demo/` into its root and press **F6** on either scene.
 - **`res://demo/endless_ball_demo.tscn`** — Stationary endless GPU vertex-displaced terrain with a keyboard-controllable rolling ball (`WASD`/Arrows, `Space` to jump, `1`/`2` or `M` to toggle **Per Vertex** Triangle vs **Per Face** Square Collision Blanket).
 - **`res://demo/terrain_demo.tscn`** — Scrolling 4-octave fBM vertex-displaced terrain patch scanned by a live `8×8` multi-ray grid.
 
 ---
+
+## Running the tests
+
+From the repository root, import the project once and run the sensor tests.
+
+```sh
+godot --headless --import
+godot --headless --script tests/sensor_test.gd
+```
+
+Headless tests use synthetic readback data. Automatic rendering is paused under the dummy renderer and manual casts return a miss. To check live rendering, run the same test with a display and a selected renderer.
+
+```sh
+godot --rendering-method forward_plus --script tests/sensor_test.gd
+godot --rendering-method mobile --script tests/sensor_test.gd
+godot --rendering-method gl_compatibility --script tests/sensor_test.gd
+```
 
 ## Usage
 
@@ -138,7 +155,7 @@ func _process(_delta: float) -> void:
 			var col: Color = sensor.collision_colors[i]
 ```
 
-Or await an entire grid snapshot on demand:
+Use `cast_all()` to save an independent snapshot. Later captures and grid changes leave its arrays unchanged.
 
 ```gdscript
 var grid: Dictionary = await sensor.cast_all()
