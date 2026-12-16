@@ -3,21 +3,20 @@ render_mode unshaded, cull_disabled, depth_draw_never, depth_test_disabled, shad
 
 // Compatibility (OpenGL) tiled multi-ray fallback shader for ProximitySensor.
 // Each ray (rx, ry) occupies a 3x3 pixel tile in a (grid_size * 3) viewport:
-//   local (0, 0): High 12 bits of 24-bit error-tolerant normalized linear depth (3 x base-16)
+//   local (0, 0): High 12 bits of 24-bit error-tolerant device depth (3 x base-16)
 //   local (1, 0): World-space surface normal encoded in [0, 1]
 //   local (2, 0): Scene color at tile center pixel
 //   local (0, 1): Hit flag in R channel (1.0 = hit, 0.0 = sky/miss)
-//   local (1, 1): Low 12 bits of 24-bit error-tolerant normalized linear depth (3 x base-16)
+//   local (1, 1): Low 12 bits of 24-bit error-tolerant device depth (3 x base-16)
 
 uniform sampler2D depth_texture : hint_depth_texture, repeat_disable, filter_nearest;
 uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_nearest;
 uniform vec2 expected_vp_size = vec2(3.0, 3.0);
-uniform float cam_near = 0.005;
-uniform float cam_far = 1.005;
 
 void vertex() {
-	// Collapse quad outside clip space for every viewport other than this sensor's viewport.
-	if (abs(VIEWPORT_SIZE.x - expected_vp_size.x) > 0.5 || abs(VIEWPORT_SIZE.y - expected_vp_size.y) > 0.5) {
+	// This quad is at the camera origin. Reject overlays from other locations.
+	if (any(greaterThan(abs(VIEWPORT_SIZE - expected_vp_size), vec2(0.5))) ||
+			length(MODELVIEW_MATRIX[3].xyz) > 0.01) {
 		POSITION = vec4(2.0, 2.0, 2.0, 1.0);
 	} else {
 		POSITION = vec4(VERTEX.xy * 2.0, 0.0, 1.0);
@@ -61,18 +60,18 @@ void fragment() {
 	vec4 v_pos = INV_PROJECTION_MATRIX * vec4(0.0, 0.0, 1.0, 1.0);
 	bool reversed_z = (-v_neg.z / v_neg.w) > (-v_pos.z / v_pos.w);
 
-	float raw_d = textureLod(depth_texture, center_uv, 0.0).r;
-	bool hit = reversed_z ? (raw_d > 1e-6) : (raw_d < 1.0 - 1e-6);
+	highp float raw_d = textureLod(depth_texture, center_uv, 0.0).r;
+	// Co-located cameras may see each other's quads. Encode only the active
+	// viewport's depth. The receiving sensor knows its own projection and range.
+	highp float depth = reversed_z ? raw_d : 1.0 - raw_d;
+	bool hit = depth > 0.0;
 
 	vec3 out_rgb = vec3(0.0);
-	if (local_px.y == 0) {
-		if (local_px.x == 0) {
-			vec3 vp_c = view_pos_at(center_uv, raw_d, INV_PROJECTION_MATRIX);
-			float linear_d = -vp_c.z;
-			float norm_depth = hit ? clamp((linear_d - cam_near) / max(cam_far - cam_near, 1e-6), 0.0, 1.0) : 1.0;
-			int scaled = int(round(norm_depth * 16777215.0));
-			out_rgb = pack_24bit_hi(scaled);
-		} else if (local_px.x == 1) {
+	if (local_px.x == local_px.y && local_px.x < 2) {
+		highp int scaled = int(round(depth * 16777215.0));
+		out_rgb = local_px.x == 0 ? pack_24bit_hi(scaled) : pack_24bit_lo(scaled);
+	} else if (local_px.y == 0) {
+		if (local_px.x == 1) {
 			vec3 world_n = vec3(0.0, 1.0, 0.0);
 			if (hit) {
 				vec3 vp_c = view_pos_at(center_uv, raw_d, INV_PROJECTION_MATRIX);
@@ -88,10 +87,10 @@ void fragment() {
 				float d_u = textureLod(depth_texture, uv_u, 0.0).r;
 				float d_d = textureLod(depth_texture, uv_d, 0.0).r;
 
-				bool hit_r = reversed_z ? (d_r > 1e-6) : (d_r < 1.0 - 1e-6);
-				bool hit_l = reversed_z ? (d_l > 1e-6) : (d_l < 1.0 - 1e-6);
-				bool hit_u = reversed_z ? (d_u > 1e-6) : (d_u < 1.0 - 1e-6);
-				bool hit_d = reversed_z ? (d_d > 1e-6) : (d_d < 1.0 - 1e-6);
+				bool hit_r = reversed_z ? (d_r > 0.0) : (d_r < 1.0);
+				bool hit_l = reversed_z ? (d_l > 0.0) : (d_l < 1.0);
+				bool hit_u = reversed_z ? (d_u > 0.0) : (d_u < 1.0);
+				bool hit_d = reversed_z ? (d_d > 0.0) : (d_d < 1.0);
 
 				vec3 dx;
 				if (hit_r && (!hit_l || abs(d_r - raw_d) <= abs(d_l - raw_d))) {
@@ -123,17 +122,8 @@ void fragment() {
 		} else {
 			out_rgb = hit ? textureLod(screen_texture, center_uv, 0.0).rgb : vec3(0.0);
 		}
-	} else if (local_px.y == 1) {
-		if (local_px.x == 0) {
-			out_rgb = vec3(hit ? 1.0 : 0.0, 0.0, 0.0);
-		} else if (local_px.x == 1) {
-			vec3 vp_c = view_pos_at(center_uv, raw_d, INV_PROJECTION_MATRIX);
-			float linear_d = -vp_c.z;
-			float norm_depth = hit ? clamp((linear_d - cam_near) / max(cam_far - cam_near, 1e-6), 0.0, 1.0) : 1.0;
-			int scaled = int(round(norm_depth * 16777215.0));
-			out_rgb = pack_24bit_lo(scaled);
-		}
+	} else if (local_px.y == 1 && local_px.x == 0) {
+		out_rgb.r = hit ? 1.0 : 0.0;
 	}
-
 	ALBEDO = out_rgb;
 }

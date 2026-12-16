@@ -122,8 +122,9 @@ void main() {
 		vec3 view_normal = vec3(0.0, 0.0, 1.0);
 		if (has_nr && !force_depth) {
 			vec4 nr = texelFetch(normal_roughness_tex, center, 0);
-			// Forward+ stores 0.0 as 127/255 in UNORM8; center decode at 127 for zero lean on flat faces.
-			vec3 unpacked = clamp((nr.xyz * 255.0 - 127.0) / 127.0, vec3(-1.0), vec3(1.0));
+			// Either of the two central UNORM8 codes may represent zero.
+			vec3 centered = nr.xyz * 255.0 - 127.5;
+			vec3 unpacked = sign(centered) * max(abs(centered) - 0.5, vec3(0.0)) / 127.0;
 			float len2 = dot(unpacked, unpacked);
 			if (len2 > 1e-6) {
 				view_normal = unpacked * inversesqrt(len2);
@@ -205,10 +206,6 @@ vec3 read_normal(int idx) {
 	);
 }
 
-float read_dist(int idx) {
-	return uintBitsToFloat(out_buf.data[u.offsets0.w + idx]);
-}
-
 vec3 project_onto_plane(vec3 q, vec3 p, vec3 n) {
 	float len2 = dot(n, n);
 	if (len2 < 1e-6) {
@@ -246,7 +243,7 @@ bool emit_triangle(vec3 a, vec3 b, vec3 c, vec3 ref_normal, float max_edge_sq) {
 	}
 	// Godot/Jolt ConcavePolygonShape3D CW front face: outward normal = cross(c - a, b - a).
 	vec3 outward = cross(c - a, b - a);
-	if (dot(outward, outward) < 1e-12) {
+	if (dot(outward, outward) <= 1e-12 * dot(c - a, c - a) * dot(b - a, b - a)) {
 		return false;
 	}
 	uint slot = atomicAdd(out_buf.data[0], 1u);
@@ -313,8 +310,9 @@ vec3 compute_shared_corner(int cx, int cy, int gx, int gy, vec3 s_right, vec3 s_
 			float denom = dot(ray_dir, n);
 			float safe_denom = abs(denom) >= 0.3 ? denom : (denom <= 0.0 ? -0.3 : 0.3);
 
-			float cell_size = is_persp ? max(read_dist(tidx) * u.scalar_params.w, 0.02) : u.scalar_params.z;
-			float half_size = max(cell_size * 0.5, 0.01);
+			// Perspective pitch depends on axial depth, not the longer off-axis ray.
+			float axial_depth = dot(p - u.cam_transform[3].xyz, ray_dir);
+			float half_size = 0.5 * (is_persp ? axial_depth * u.scalar_params.w : u.scalar_params.z);
 
 			// Corner offset relative to tile (tx, ty) center:
 			// dx == -1 means corner is on the +right side of tile; dy == -1 means -up (bottom) side.
@@ -475,21 +473,6 @@ static var _shared_sampler: RID
 static var _shared_ref_count: int = 0
 
 var result_callback: Callable
-var async_readback: bool = true
-var grid_size: Vector2i = Vector2i.ONE
-var is_perspective: bool = false
-var cam_near: float = 0.005
-var sensor_size: float = 2.5
-var fov_deg: float = 60.0
-var build_blanket: bool = false
-var blanket_per_face: bool = false
-var blanket_collect_edges: bool = false
-var blanket_max_edge_length: float = 0.0
-var force_depth_normal: bool = false:
-	set(value):
-		force_depth_normal = value
-		needs_normal_roughness = not force_depth_normal
-
 var _rd: RenderingDevice
 var _out_buffer: RID
 var _params_ubo: RID
@@ -586,7 +569,7 @@ static func _free_rd_resources(rd: RenderingDevice, buf: RID, ubo: RID, release_
 				_shared_sampler = RID()
 
 
-static func _compute_buffer_layout(active_grid: Vector2i, want_blanket: bool, want_edges: bool) -> Dictionary:
+static func _compute_buffer_layout(active_grid: Vector2i, want_blanket: bool, want_edges: bool, per_face: bool) -> Dictionary:
 	var n := active_grid.x * active_grid.y
 	var hits_words := (n + 3) >> 2
 	var off_pts := _HEADER_WORDS
@@ -595,9 +578,13 @@ static func _compute_buffer_layout(active_grid: Vector2i, want_blanket: bool, wa
 	var off_dist := off_col + 4 * n
 	var off_hits := off_dist + n
 	var off_faces := off_hits + hits_words
-	var max_tris := (4 * n) if want_blanket else 0
+	# PER_VERTEX emits one fan per 2x2 cell. PER_FACE emits a fan per hit,
+	# but only the outside four edges are included in its wireframe.
+	var cells := n if per_face else (active_grid.x - 1) * (active_grid.y - 1)
+	var max_tris := (4 * cells) if want_blanket else 0
 	var off_edges := off_faces + 9 * max_tris
-	var max_edge_verts := (16 * n) if (want_blanket and want_edges) else 0
+	var edge_verts_per_cell := 8 if per_face else 16
+	var max_edge_verts := edge_verts_per_cell * cells if want_blanket and want_edges else 0
 	var total_words := off_edges + 3 * max_edge_verts
 	return {
 		"n": n,
@@ -617,39 +604,31 @@ static func _compute_buffer_layout(active_grid: Vector2i, want_blanket: bool, wa
 	}
 
 
+func _compile_shader(source: String, label: String) -> RID:
+	var src := RDShaderSource.new()
+	src.source_compute = source
+	var spirv := _rd.shader_compile_spirv_from_source(src)
+	if not spirv.compile_error_compute.is_empty():
+		push_error("ProximitySensor %s shader failed: %s" % [label, spirv.compile_error_compute])
+		return RID()
+	return _rd.shader_create_from_spirv(spirv)
+
+
 func _ensure_resources_on_render_thread(required_bytes: int) -> bool:
-	if _rd == null:
-		return false
 	if not _owns_shared_ref:
-		if not _shared_ray_shader.is_valid():
-			var ray_src := RDShaderSource.new()
-			ray_src.source_compute = _RAY_COMPUTE_SRC
-			var ray_spirv := _rd.shader_compile_spirv_from_source(ray_src)
-			if ray_spirv.compile_error_compute != "":
-				push_error("ProximitySensor ray compute compile error: " + ray_spirv.compile_error_compute)
-				return false
-			_shared_ray_shader = _rd.shader_create_from_spirv(ray_spirv)
-			if not _shared_ray_shader.is_valid():
-				return false
-			_shared_ray_pipeline = _rd.compute_pipeline_create(_shared_ray_shader)
-
-			var bl_src := RDShaderSource.new()
-			bl_src.source_compute = _BLANKET_COMPUTE_SRC
-			var bl_spirv := _rd.shader_compile_spirv_from_source(bl_src)
-			if bl_spirv.compile_error_compute != "":
-				push_error("ProximitySensor Collision Blanket compute compile error: " + bl_spirv.compile_error_compute)
-				return false
-			_shared_blanket_shader = _rd.shader_create_from_spirv(bl_spirv)
-			if not _shared_blanket_shader.is_valid():
-				return false
-			_shared_blanket_pipeline = _rd.compute_pipeline_create(_shared_blanket_shader)
-
-			var sampler_state := RDSamplerState.new()
-			sampler_state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
-			sampler_state.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
-			_shared_sampler = _rd.sampler_create(sampler_state)
 		_shared_ref_count += 1
 		_owns_shared_ref = true
+	if not _shared_ray_shader.is_valid():
+		_shared_ray_shader = _compile_shader(_RAY_COMPUTE_SRC, "ray")
+		if not _shared_ray_shader.is_valid():
+			return false
+	if not _shared_ray_pipeline.is_valid():
+		_shared_ray_pipeline = _rd.compute_pipeline_create(_shared_ray_shader)
+	if not _shared_sampler.is_valid():
+		var sampler_state := RDSamplerState.new()
+		sampler_state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+		sampler_state.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+		_shared_sampler = _rd.sampler_create(sampler_state)
 
 	if not _params_ubo.is_valid():
 		_params_ubo = _rd.uniform_buffer_create(_UBO_SIZE, _ubo_bytes)
@@ -664,7 +643,6 @@ func _ensure_resources_on_render_thread(required_bytes: int) -> bool:
 
 	return (
 		_shared_ray_pipeline.is_valid()
-		and _shared_blanket_pipeline.is_valid()
 		and _shared_sampler.is_valid()
 		and _params_ubo.is_valid()
 		and _out_buffer.is_valid()
@@ -675,35 +653,50 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	if _disposed or _rd == null or _submission.is_empty():
 		return
 
+	var stamp := _submission
+	_submission = {}
 	var rsb := render_data.get_render_scene_buffers() as RenderSceneBuffersRD
 	var rsd := render_data.get_render_scene_data()
 	if rsb == null or rsd == null:
+		_fail_capture(stamp)
 		return
 
 	var sz := rsb.get_internal_size()
-	var active_grid := Vector2i(maxi(sz.x / 3, 1), maxi(sz.y / 3, 1))
-	var want_blanket := build_blanket
-	var want_edges := blanket_collect_edges
-	var layout := _compute_buffer_layout(active_grid, want_blanket, want_edges)
-	layout["stamp"] = _submission
-	_submission = {}
-	var required_bytes: int = layout["total_bytes"]
-	if not _ensure_resources_on_render_thread(required_bytes):
+	var active_grid: Vector2i = stamp.grid
+	if sz != active_grid * 3:
+		_fail_capture(stamp)
+		return
+	var per_face: bool = stamp.per_face
+	var want_blanket: bool = stamp.blanket
+	var want_edges: bool = stamp.wire
+	# Plain sensors never compile the second pipeline. On failure, keep the
+	# ray pass usable and let the sensor build faces on the CPU.
+	if want_blanket and not _shared_blanket_pipeline.is_valid():
+		if not _shared_blanket_shader.is_valid():
+			_shared_blanket_shader = _compile_shader(_BLANKET_COMPUTE_SRC, "blanket")
+		if _shared_blanket_shader.is_valid():
+			_shared_blanket_pipeline = _rd.compute_pipeline_create(_shared_blanket_shader)
+		want_blanket = _shared_blanket_pipeline.is_valid()
+	var layout := _compute_buffer_layout(active_grid, want_blanket, want_edges, per_face)
+	layout["stamp"] = stamp
+	if not _ensure_resources_on_render_thread(layout.total_bytes):
+		_fail_capture(stamp)
 		return
 
 	var depth_tex := rsb.get_depth_layer(0)
 	var color_tex := rsb.get_color_layer(0)
 	if not depth_tex.is_valid() or not color_tex.is_valid():
+		_fail_capture(stamp)
 		return
 
+	var force_depth_normal: bool = stamp.depth_normal
 	var has_nr := (not force_depth_normal) and rsb.has_texture(&"forward_clustered", &"normal_roughness")
 	var nr_tex := rsb.get_texture(&"forward_clustered", &"normal_roughness") if has_nr else color_tex
 
 	# Encode ParamsUBO (208 bytes, std140)
 	var inv_proj := rsd.get_cam_projection().inverse()
 	var cam_xf := rsd.get_cam_transform()
-	var persp := is_perspective
-	var per_face := blanket_per_face
+	var persp: bool = stamp.perspective
 
 	var off := 0
 	for col_i in 4:
@@ -750,10 +743,10 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	_ubo_bytes.encode_s32(188, 0)
 
 	var dom_grid := float(maxi(active_grid.x, active_grid.y))
-	var base_cell := maxf(sensor_size / dom_grid, 0.02)
-	var persp_factor := (2.0 * tan(deg_to_rad(fov_deg * 0.5))) / dom_grid if persp else 0.0
-	var max_edge_sq := blanket_max_edge_length * blanket_max_edge_length if blanket_max_edge_length > 0.0 else 0.0
-	_ubo_bytes.encode_float(192, cam_near)
+	var base_cell := float(stamp.span) / dom_grid
+	var persp_factor := (2.0 * tan(deg_to_rad(stamp.angle * 0.5))) / dom_grid if persp else 0.0
+	var max_edge_sq := float(stamp.edge_length) * float(stamp.edge_length)
+	_ubo_bytes.encode_float(192, stamp.near_z)
 	_ubo_bytes.encode_float(196, max_edge_sq)
 	_ubo_bytes.encode_float(200, base_cell)
 	_ubo_bytes.encode_float(204, persp_factor)
@@ -771,6 +764,7 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 
 	var ray_set := UniformSetCacheRD.get_cache(_shared_ray_shader, 0, _ray_uniforms)
 	if not ray_set.is_valid():
+		_fail_capture(stamp)
 		return
 
 	var groups_x := (active_grid.x + 7) >> 3
@@ -790,12 +784,14 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 			_rd.compute_list_bind_compute_pipeline(cl, _shared_blanket_pipeline)
 			_rd.compute_list_bind_uniform_set(cl, blanket_set, 0)
 			_rd.compute_list_dispatch(cl, groups_x, groups_y, 1)
+		else:
+			layout["want_blanket"] = false
 
 	_rd.compute_list_end()
 
 	# Each asynchronous copy captures this dispatch before the next buffer clear.
 	# Keeping only one copy in flight used to discard intermediate GPU results.
-	if async_readback:
+	if stamp.async_copy:
 		var err := _rd.buffer_get_data_async(_out_buffer, _on_async_readback.bind(active_grid, layout))
 		if err == OK:
 			return
@@ -803,8 +799,13 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	_on_async_readback(_rd.buffer_get_data(_out_buffer), active_grid, layout)
 
 
+func _fail_capture(stamp: Dictionary) -> void:
+	if not _disposed and result_callback.is_valid():
+		result_callback.call_deferred(PackedByteArray(), stamp.grid, {"stamp": stamp})
+
+
 func _on_async_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dictionary) -> void:
-	if _disposed or bytes.size() < int(layout["total_bytes"]):
+	if _disposed:
 		return
 	if result_callback.is_valid():
 		result_callback.call_deferred(bytes, active_grid, layout)

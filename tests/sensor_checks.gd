@@ -153,8 +153,92 @@ func plane_checks() -> void:
 	check(s.get_collision_blanket_faces().is_empty() and s.get_collision_blanket_shape().get_faces().is_empty(),
 		"clear stale blanket", str(s.get_collision_blanket_faces().size()))
 	s.queue_free()
+	await get_tree().process_frame
+	await geometry_checks()
+	stage = "sloping plane"
+	plane.rotation.x = 0.3
+	var tilted := ProximitySensor.new()
+	tilted.enabled = false
+	tilted.position = Vector3.UP * 2
+	tilted.target_position = Vector3.DOWN * 4
+	tilted.grid_size = Vector2i(3, 5)
+	add_child(tilted)
+	await tilted.cast()
+	var expected := plane.global_basis.y
+	var good := 0
+	for i in tilted.get_hit_indices():
+		if tilted.collision_normals[i].dot(expected) > 0.998 and absf(expected.dot(tilted.collision_points[i])) < 0.005:
+			good += 1
+	check(good == 15, "sloping plane normals and positions", str(good))
+	tilted.queue_free()
 	plane.queue_free()
 	await get_tree().process_frame
+	await get_tree().process_frame
+
+
+func geometry_checks() -> void:
+	stage = "two sensors"
+	var a := ProximitySensor.new()
+	var b := ProximitySensor.new()
+	for sensor in [a, b]:
+		sensor.enabled = false
+		sensor.position = Vector3.UP * 2
+		sensor.target_position = Vector3.DOWN * (4 if sensor == a else 10)
+		add_child(sensor)
+	await a.cast()
+	await b.cast()
+	check(absf(a.last_distance - 2.0) < 0.01 and absf(b.last_distance - 2.0) < 0.01,
+		"same grid, different ranges", str([a.last_distance, b.last_distance]))
+	b.queue_free()
+	await get_tree().process_frame
+
+	stage = "projection footprint"
+	a.grid_size = Vector2i(3, 1)
+	a.projection_mode = ProximitySensor.ProjectionMode.PERSPECTIVE
+	a.fov = 90.0
+	a.collision_blanket_mode = ProximitySensor.CollisionBlanketMode.PER_FACE
+	a.generate_collision_blanket = true
+	await a.cast()
+	for i in 3:
+		await get_tree().physics_frame
+	# A 90-degree fan at 2 m spans exactly 4 m across a plane.
+	var half_width := 0.0
+	for vertex in a.get_collision_blanket_faces():
+		half_width = maxf(half_width, absf(vertex.z))
+	check(absf(half_width - 2.0) < 0.01, "perspective half width", str(half_width))
+	a.grid_size = Vector2i.ONE
+	a.projection_mode = ProximitySensor.ProjectionMode.ORTHOGONAL
+	a.sensor_size = 0.01
+	await a.cast()
+	# Changing the next capture must not resize the previous sample's faces.
+	a.sensor_size = 1.0
+	for i in 3:
+		await get_tree().physics_frame
+	var radius := 0.0
+	for vertex in a.get_collision_blanket_faces():
+		radius = maxf(radius, absf(vertex.z))
+	check(absf(radius - 0.005) < 0.0001, "small ortho half width", str(radius))
+	a.cull_mask = 0
+	await a.cast()
+	check(not a.last_is_colliding and a.get_hit().is_empty(), "empty layer mask", str(a.last_distance))
+	a.cull_mask = 1
+	a.grid_size = Vector2i(3, 2)
+	a.sensor_size = 3.0
+	a.Visualize = ProximitySensor.VISUALIZE_ALWAYS
+	for mode in [ProximitySensor.CollisionBlanketMode.PER_VERTEX, ProximitySensor.CollisionBlanketMode.PER_FACE]:
+		a.collision_blanket_mode = mode
+		await a.cast()
+		for i in 3:
+			await get_tree().physics_frame
+		var expected := 8 if mode == ProximitySensor.CollisionBlanketMode.PER_VERTEX else 24
+		var count := a.get_collision_blanket_faces().size() / 3
+		check(count == expected, "rectangular wireframe mode %d" % mode, str(count))
+	a.collision_blanket_max_edge_length = 0.1
+	await a.cast()
+	for i in 3:
+		await get_tree().physics_frame
+	check(a.get_collision_blanket_faces().is_empty(), "edge limit", str(a.get_collision_blanket_faces().size()))
+	a.queue_free()
 	await get_tree().process_frame
 
 

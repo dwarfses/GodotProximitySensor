@@ -27,10 +27,13 @@ var _jump_requested := false
 var _spawn_pos: Vector3
 var _original_scale := -1.0
 var _original_shadows := false
+var _hud_elapsed := 0.0
+var _renderer_name: String
 
 
 func _ready() -> void:
-	if (OS.has_feature("android") and RenderingServer.get_current_rendering_method() == "forward_plus"
+	_renderer_name = RenderingServer.get_current_rendering_method()
+	if (OS.has_feature("android") and _renderer_name == "forward_plus"
 			and android_forward_plus_scale < 1.0):
 		# Only the demo camera needs fewer pixels. Sensor grid resolution is independent.
 		_original_scale = get_viewport().scaling_3d_scale
@@ -104,6 +107,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _reset_ball() -> void:
+	_jump_requested = false
 	ball.linear_velocity = Vector3.ZERO
 	ball.angular_velocity = Vector3.ZERO
 	var ground_y := sensor.last_collision_point.y if sensor.last_is_colliding else _spawn_pos.y
@@ -167,7 +171,10 @@ func _process(delta: float) -> void:
 	var target_cam_pos := ball.global_position + camera_offset
 	camera.global_position = camera.global_position.lerp(target_cam_pos, clampf(camera_follow_speed * delta, 0.0, 1.0))
 	camera.look_at(ball.global_position + Vector3(0.0, 0.25, 0.0), Vector3.UP)
-	_update_hud()
+	_hud_elapsed += delta
+	if _hud_elapsed >= 0.1:
+		_hud_elapsed = fmod(_hud_elapsed, 0.1)
+		_update_hud()
 
 
 func _sync_sensor_and_terrain() -> void:
@@ -200,8 +207,8 @@ func _update_hud() -> void:
 		"WASD / Arrows: Roll  |  Space: Jump  |  R: Reset\n"
 		+ "1: Per Vertex (Triangle)  |  2: Per Face (Square)  |  V: Rays  |  C: Blanket\n"
 		+ "Collision Blanket: %s  |  Speed: %.1f m/s\n"
-		+ "%d FPS  |  %d/%d hits  |  Sample delay: %s"
-	) % [blanket_status, speed, Engine.get_frames_per_second(),
+		+ "%s  |  %d FPS  |  %d/%d hits  |  Sample delay: %s"
+	) % [blanket_status, speed, _renderer_name, Engine.get_frames_per_second(),
 		sensor.get_hit_count(), sensor.get_ray_count(), delay]
 
 	if color_swatch != null and sensor.last_is_colliding:

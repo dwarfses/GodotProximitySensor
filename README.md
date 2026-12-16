@@ -29,13 +29,13 @@ https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
   - **Perspective** diverging cones & 2D/3D scanlines (LiDAR simulation, robotics, AI vision cones)
 - **Dual-Pass GPU Compute Pipeline (Forward+ & Forward Mobile):** Uses a shared `CompositorEffect` with two compute passes and a single non-blocking `RenderingDevice.buffer_get_data_async()` readback (full 32-bit float precision, no in-scene overlay mesh):
   - **Pass 1:** Extracts ray hits, world-space positions, normals, distances, and sRGB colors directly into a packed Struct-of-Arrays GPU buffer.
-  - **Pass 2:** Builds and atomically compacts the **Collision Blanket** collision triangles (`PER_VERTEX` / `PER_FACE`) and wireframe edges directly on the GPU, unpacked into Godot `Packed*Array`s via zero-loop C++ bulk slicing (`~0.20 ms` CPU time for `64×64` = `4,096` rays / `16,384` triangles, 100% pure GDScript).
+  - **Pass 2** builds the optional collision blanket and wireframe. Godot compiles this compute shader on first use. The output buffer reserves up to four triangles per square, with one square per hit in `PER_FACE` mode or one per 2×2 cell in `PER_VERTEX` mode.
 - **Full Cross-Renderer Support:**
   | Renderer | Backend | Depth Precision | Normals | Collision Blanket | Readback |
   | :--- | :--- | :--- | :--- | :--- | :--- |
   | **Forward+** | Dual-Pass `CompositorEffect` Compute | 32-bit float | `normal_roughness` (zero-bias decoded) or 3×3 depth-reconstructed | **GPU Compute** (zero-loop C++ unpack) | Non-blocking async (`buffer_get_data_async`) |
   | **Forward Mobile** | Dual-Pass `CompositorEffect` Compute | 32-bit float | Edge-aware 3×3 depth-reconstructed | **GPU Compute** (zero-loop C++ unpack) | Non-blocking async (`buffer_get_data_async`) |
-  | **Compatibility (OpenGL)** | Tiled `overlay.gdshader` | 24-bit error-tolerant (16.7M levels) | Edge-aware 3×3 depth-reconstructed | CPU GDScript fallback | Frame post-draw (`SubViewport`) |
+  | **Compatibility (OpenGL)** | Tiled `overlay.gdshader` | 24-bit device-depth encoding | Edge-aware 3×3 depth-reconstructed | CPU GDScript fallback | Frame post-draw (`SubViewport`) |
 - **Dynamic Physics Collision Blanket (Per Vertex / Per Face):** Optionally drapes a watertight `ConcavePolygonShape3D` on a stationary world-space `StaticBody3D` (`top_level = true` at `Transform3D.IDENTITY`), updated **post-physics** (deferred from `_physics_process`) with automatic sleeping-body wake so rolling `RigidBody3D` objects ride smoothly over moving sensors or animated vertex-displaced terrain without "carpet-pull" impulses.
 - **GPU-Instanced Debug Visualizer:** Renders 1 to 4,096 rays in 5 batched `MultiMeshInstance3D` draw calls (plus a zero-loop `ArrayMesh` wireframe for the Collision Blanket), with per-ray hit/miss coloring, hit-color-matched normal pointers with seamless black outlines, and an optional Collision Blanket wireframe overlay.
 - **Tested on Godot 4.8** with Forward+, Mobile and Compatibility on Android.
@@ -65,7 +65,7 @@ Use CPU `RayCast3D` for instant gameplay hitscan and physics body identification
 
 ### Try the Included Demos
 
-Copy `demo/` into your project and press **F6** on either scene:
+Copy the entire `demo/` directory, including the shared `terrain_noise.gdshaderinc` file. Press **F6** on either scene.
 - **`res://demo/endless_ball_demo.tscn`** — Stationary endless GPU vertex-displaced terrain with a keyboard-controllable rolling ball (`WASD`/Arrows, `Space` to jump, `1`/`2` or `M` to toggle **Per Vertex** Triangle vs **Per Face** Square Collision Blanket).
 - **`res://demo/terrain_demo.tscn`** — Scrolling 4-octave fBM vertex-displaced terrain patch scanned by a live `8×8` multi-ray grid.
 
@@ -214,6 +214,8 @@ sensor.show_collision_blanket = true
 
 ---
 
+The `PER_FACE` footprint follows the ray spacing, even below 2 cm. In perspective mode the cell width depends on depth along the camera axis. A 90° horizontal fan looking straight at a flat wall 2 m away spans 4 m. At long range, depth-buffer precision can limit distance accuracy, particularly in perspective mode.
+
 ### Checking the physics surface under a moving body
 
 The center ray reports the surface at capture time. A moving rider may already be somewhere else. During physics processing, query a short world-space segment against the current blanket.
@@ -233,11 +235,11 @@ func _physics_process(_delta: float) -> void:
 
 For a following sensor, allow room on each side for the rider's radius plus travel during sample age and the next physics update. At 5 m/s a 0.5 s delay already costs 2.5 m of coverage. Add margin for turns and frame spikes. Increase grid density when widening the footprint to preserve small terrain features. Per-vertex faces stop at the outer ray centers.
 
-The ball demo uses 17×17 rays across 6.8 m. On Android Forward+ it defaults to half-scale 3D rendering and disables the demo light's shadows. Set `android_forward_plus_scale` to 1.0 on the demo root to keep the project's original scale and shadows. The sensor viewport keeps its full grid. Use Mobile for smoother playback on devices where Forward+ is slow.
+The ball demo uses 17×17 rays across 6.8 m. Its HUD reports the active renderer, frame rate, hits and sample delay. On Android Forward+ it defaults to half-scale 3D rendering and disables the demo light's shadows. Set `android_forward_plus_scale` to 1.0 on the demo root to keep the project's original scale and shadows. The sensor viewport keeps its full grid. Use Mobile for smoother playback on devices where Forward+ is slow.
 
 ### Running the regression scene
 
-Copy `addons/`, `demo/` and `tests/` into a Godot project and let the editor import them. Run `tests/sensor_checks.tscn` with F6 and leave the controls untouched. Use a real renderer. The scene prints each result, checks 25 conditions and quits with status 0 on success. It covers a known plane, miss cases, 4,096 rays, sample timing, manual and automatic casts, scrolling terrain, both blanket modes and jumping.
+Copy `addons/`, `demo/` and `tests/` into a Godot project and let the editor import them. Run `tests/sensor_checks.tscn` with F6 and leave the controls untouched. Use a real renderer. The scene prints each result, checks 33 conditions and quits with status 0 on success. It covers flat and sloping surfaces, multiple cameras with different ranges, grid footprints, miss cases, 4,096 rays, sample timing, scrolling terrain, both blanket modes and jumping.
 
 With a command-line build, run `godot --path . res://tests/sensor_checks.tscn -- --slow` to cap the ball demo at 4 FPS. Use `--native` instead to keep full resolution on Android Forward+. Optional `--screenshots` saves the demo views in the project root when writable.
 
