@@ -83,7 +83,7 @@ static func _emit_triangle(
 	# Godot/Jolt ConcavePolygonShape3D front face is CW viewed from outside:
 	# outward normal is (c - a).cross(b - a).
 	var outward := (c - a).cross(b - a)
-	if outward.length_squared() < 1e-12:
+	if outward.length_squared() <= 1e-12 * c.distance_squared_to(a) * b.distance_squared_to(a):
 		return false
 	if outward.dot(ref_normal) >= 0.0:
 		faces.append(a)
@@ -257,8 +257,10 @@ static func _build_per_face_squares(
 
 			var cell_size := base_cell_size
 			if is_perspective and idx < distances.size():
-				cell_size = maxf(distances[idx] * persp_cell_factor, 0.02)
-			var half_size := maxf(cell_size * 0.5, 0.01)
+				# Convert radial distance to camera-axis depth for equal pixel spacing.
+				var offset := Vector2(x + 0.5 - gx * 0.5, y + 0.5 - gy * 0.5) * persp_cell_factor
+				cell_size = distances[idx] * persp_cell_factor / sqrt(1.0 + offset.length_squared())
+			var half_size := cell_size * 0.5
 
 			var d00 := -sensor_right * half_size + sensor_up * half_size # corner (x, y)
 			var d10 :=  sensor_right * half_size + sensor_up * half_size # corner (x+1, y)

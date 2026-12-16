@@ -14,7 +14,7 @@ Works on **vertex-displaced shaders** (water waves, scrolling terrain, foliage, 
 <img alt="endless_terrain_rolling_ball" src="https://github.com/user-attachments/assets/151e8842-6234-41ef-a96d-9250fb425535" />
 </p>
 <p align="center">
-  <em>A single <code>ProximitySensor</code> casting a 3×3 tiled ray grid over an endless vertex-displaced terrain shader (zero manual colliders) and generating a live <strong>Collision Blanket</strong> underneath a rolling <code>RigidBody3D</code> ball.</em>
+  <em>A single <code>ProximitySensor</code> casting a tiled ray grid over an endless vertex-displaced terrain shader (zero manual colliders) and generating a live <strong>Collision Blanket</strong> underneath a rolling <code>RigidBody3D</code> ball.</em>
 </p>
 
 https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
@@ -27,18 +27,18 @@ https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
 - **Single-Camera Tiled Multi-Ray Grids:** Cast anywhere from `1×1` (single ray) up to `64×64` (`4,096` simultaneous rays) in **one GPU render pass**, using either:
   - **Orthogonal** parallel ray grids (terrain scanning, hovercraft/vehicle ground probes, buoyancy arrays, IK foot placement)
   - **Perspective** diverging cones & 2D/3D scanlines (LiDAR simulation, robotics, AI vision cones)
-- **Dual-Pass Zero-Stall GPU Compute Pipeline (Forward+ & Forward Mobile):** Uses a shared `CompositorEffect` with two compute passes and a single non-blocking `RenderingDevice.buffer_get_data_async()` readback (full 32-bit float precision, no in-scene overlay mesh):
+- **Dual-Pass GPU Compute Pipeline (Forward+ & Forward Mobile):** Uses a shared `CompositorEffect` with two compute passes and a single non-blocking `RenderingDevice.buffer_get_data_async()` readback (full 32-bit float precision, no in-scene overlay mesh):
   - **Pass 1:** Extracts ray hits, world-space positions, normals, distances, and sRGB colors directly into a packed Struct-of-Arrays GPU buffer.
-  - **Pass 2:** Builds and atomically compacts the **Collision Blanket** collision triangles (`PER_VERTEX` / `PER_FACE`) and wireframe edges directly on the GPU, unpacked into Godot `Packed*Array`s via zero-loop C++ bulk slicing (`~0.20 ms` CPU time for `64×64` = `4,096` rays / `16,384` triangles, 100% pure GDScript).
+  - **Pass 2** builds the optional collision blanket and wireframe. Godot compiles this compute shader on first use. The output buffer reserves up to four triangles per square, with one square per hit in `PER_FACE` mode or one per 2×2 cell in `PER_VERTEX` mode.
 - **Full Cross-Renderer Support:**
   | Renderer | Backend | Depth Precision | Normals | Collision Blanket | Readback |
   | :--- | :--- | :--- | :--- | :--- | :--- |
   | **Forward+** | Dual-Pass `CompositorEffect` Compute | 32-bit float | `normal_roughness` (zero-bias decoded) or 3×3 depth-reconstructed | **GPU Compute** (zero-loop C++ unpack) | Non-blocking async (`buffer_get_data_async`) |
   | **Forward Mobile** | Dual-Pass `CompositorEffect` Compute | 32-bit float | Edge-aware 3×3 depth-reconstructed | **GPU Compute** (zero-loop C++ unpack) | Non-blocking async (`buffer_get_data_async`) |
-  | **Compatibility (OpenGL)** | Tiled `overlay.gdshader` | 24-bit error-tolerant (16.7M levels) | Edge-aware 3×3 depth-reconstructed | CPU GDScript fallback | Frame post-draw (`SubViewport`) |
+  | **Compatibility (OpenGL)** | Tiled `overlay.gdshader` | 24-bit device-depth encoding | Edge-aware 3×3 depth-reconstructed | CPU GDScript fallback | Frame post-draw (`SubViewport`) |
 - **Dynamic Physics Collision Blanket (Per Vertex / Per Face):** Optionally drapes a watertight `ConcavePolygonShape3D` on a stationary world-space `StaticBody3D` (`top_level = true` at `Transform3D.IDENTITY`), updated **post-physics** (deferred from `_physics_process`) with automatic sleeping-body wake so rolling `RigidBody3D` objects ride smoothly over moving sensors or animated vertex-displaced terrain without "carpet-pull" impulses.
 - **GPU-Instanced Debug Visualizer:** Renders 1 to 4,096 rays in 5 batched `MultiMeshInstance3D` draw calls (plus a zero-loop `ArrayMesh` wireframe for the Collision Blanket), with per-ray hit/miss coloring, hit-color-matched normal pointers with seamless black outlines, and an optional Collision Blanket wireframe overlay.
-- **Tested on Godot 4.8** (compatible with Godot 4.4–4.8+).
+- **Tested on Godot 4.8** with Forward+, Mobile and Compatibility on Linux. The Mobile renderer on desktop does not verify Android device performance.
 
 ---
 
@@ -51,7 +51,7 @@ https://github.com/user-attachments/assets/6e1ed764-a86d-4b0c-b619-ea29a34ff3d8
 | Samples rendered surface color (textures, splatmaps, shaders) | Yes | Manual UV lookup only |
 | Captures normal-map & smooth-shaded normals (Forward+) | Yes | Flat collider face only |
 | Scales to 64–1,024+ rays in a single grid | 1 render pass | Linear CPU physics cost |
-| Zero-latency hitscan & collider `Node` reference | 1–2 frame async latency | Instant + returns `Object` |
+| Zero-latency hitscan & collider `Node` reference | Variable async latency | Instant + returns `Object` |
 
 Use CPU `RayCast3D` for instant gameplay hitscan and physics body identification; use `ProximitySensor` for shader-driven worlds, color/material sensing, buoyancy, terrain profiling, and simulated LiDAR/depth sensors.
 
@@ -65,28 +65,62 @@ Use CPU `RayCast3D` for instant gameplay hitscan and physics body identification
 
 ### Try the Included Demos
 
-Open this repository's `project.godot` in Godot 4.8 and press **F5** for the ball demo. If you installed the addon in another project, copy `demo/` into its root and press **F6** on either scene.
+Open this repository's `project.godot` in Godot 4.8 and press **F5** for the ball demo. In another project, copy the entire `demo/` directory, including `terrain_noise.gdshaderinc`. Press **F6** on either scene.
 - **`res://demo/endless_ball_demo.tscn`** — Stationary endless GPU vertex-displaced terrain with a keyboard-controllable rolling ball (`WASD`/Arrows, `Space` to jump, `1`/`2` or `M` to toggle **Per Vertex** Triangle vs **Per Face** Square Collision Blanket).
 - **`res://demo/terrain_demo.tscn`** — Scrolling 4-octave fBM vertex-displaced terrain patch scanned by a live `8×8` multi-ray grid.
 
 ---
 
-## Running the tests
+## What can I build?
 
-From the repository root, import the project once and run the sensor tests.
+| Task | Start with | How to use the result |
+| --- | --- | --- |
+| Foot placement on animated terrain | One downward ray per foot | Place the foot at `hit.point` and tilt it toward `hit.normal`. Check the sample age before planting. |
+| Hovercraft or floating platform | A 3×3 parallel grid aimed down | Calculate each spring from the corresponding hit distance. Use `get_hit_fraction()` to detect partial support at an edge. |
+| Tire tracks and footsteps | A short ray below the wheel or foot | Choose dust or splashes from the sampled color. Use an explicit material ID if exact classification matters. |
+| Obstacle warning | A 17×1 perspective fan facing forward | Filter with `get_hit_indices(3.0)` for hits within 3 m. The closest ray gives the warning direction and distance. |
+| Terrain mapping | An orthogonal grid and manual `cast_all()` | Save the world points, hit mask and capture origin together. Misses contain endpoints, so filter them out. |
+| Rolling on a vertex shader | A wide grid with a collision blanket | Check actual physics support below the rider with `intersect_blanket()`. |
 
-```sh
-godot --headless --import
-godot --headless --script tests/sensor_test.gd
+The sensor sees the nearest rendered depth on the selected visual layers. A transparent surface that writes no depth can be invisible to it. Use physics queries when you need a collider identity or a result in the current physics tick.
+
+### Reading a completed sample
+
+```gdscript
+@onready var sensor: ProximitySensor = $ProximitySensor
+
+func _ready() -> void:
+	sensor.grid_updated.connect(_on_grid)
+
+func _on_grid() -> void:
+	# Pick an age limit that suits the speed of your character.
+	if sensor.get_sample_age_ms() > 100.0:
+		return
+	var hit := sensor.get_closest_hit()
+	if not hit.is_empty() and hit.distance < 3.0:
+		print("Obstacle at ", hit.point, " in cell ", hit.cell)
 ```
 
-Headless tests use synthetic readback data. Automatic rendering is paused under the dummy renderer and manual casts return a miss. To check live rendering, run the same test with a display and a selected renderer.
+| Method | Result |
+| --- | --- |
+| `get_hit(index = -1)`, `get_hit_at(x, y)`, `get_closest_hit()` | A dictionary with `point`, `normal`, `color`, `distance`, `cell`, `index` and `sample_id`. Returns `{}` for a miss or invalid input. The closest hit minimizes ray distance. |
+| `get_center_ray_index()` | Flat center index. An even dimension selects the higher of the two middle indices. Use odd dimensions for a ray on the axis. |
+| `get_hit_indices(max_distance = INF)` | Row-major `PackedInt32Array` of hits within the inclusive distance limit. |
+| `get_hit_fraction()` | Fraction of rays that hit, from 0 to 1. |
+| `get_snapshot()` | Independent copy of the last grid without rendering. `await cast_all()` requests a new capture first. |
+| `get_sample_id()`, `get_sample_origin()` | Increasing request number and sensor world position at request time. Before capture or after a resize these return 0 and `null`. |
+| `get_latency_frames()`, `get_latency_ms()` | Delay from the request until the result became available, including rendering. |
+| `get_sample_age_ms()` | Time since the request. Age keeps increasing between updates. All timing methods return −1 before the first result. |
 
-```sh
-godot --rendering-method forward_plus --script tests/sensor_test.gd
-godot --rendering-method mobile --script tests/sensor_test.gd
-godot --rendering-method gl_compatibility --script tests/sensor_test.gd
-```
+These methods also work after manual casts with `enabled = false`. Existing live getters such as `is_colliding()`, `is_ray_colliding()` and `get_hit_count()` still require `enabled`. Use the packed arrays for loops that visit many rays. The convenience methods create dictionaries or arrays on demand.
+
+`hit_started` and `hit_ended` fire when the center ray gains or loses a hit. They track completed samples, including manual casts. They do not identify objects. `grid_updated` fires once per completed grid. Resizing resets the current sample and invalidates outstanding requests.
+
+### Latency and motion
+
+Forward+ and Mobile can have multiple GPU copies in flight. This lets a new result arrive each rendered frame after warmup, even when an individual result takes several frames. Two frames at 60 FPS take about 33 ms. At 4 FPS they take 500 ms. Measure both FPS and sample age on the target device.
+
+Manual casts wait for their request or a newer one. Requests in the same frame may share one render of the latest pose. Await each cast before moving the sensor if each position matters. Disabling automatic updates allows previously submitted captures to finish. To reduce transfer bandwidth on large grids, set `update_interval` or cast on demand. Synchronous readback can block rendering.
 
 ## Usage
 
@@ -155,13 +189,14 @@ func _process(_delta: float) -> void:
 			var col: Color = sensor.collision_colors[i]
 ```
 
-Use `cast_all()` to save an independent snapshot. Later captures and grid changes leave its arrays unchanged.
+Or await an entire grid snapshot on demand:
 
 ```gdscript
 var grid: Dictionary = await sensor.cast_all()
 # Keys: "points" (PackedVector3Array), "normals" (PackedVector3Array),
 #       "colors" (PackedColorArray), "distances" (PackedFloat32Array),
 #       "hits" (PackedByteArray), "grid_size" (Vector2i)
+# Metadata includes sample_id, origin, capture_usec, latency_ms and latency_frames.
 ```
 
 ### Dynamic Collision Blanket (Rolling Bodies on GPU Shaders)
@@ -179,10 +214,41 @@ sensor.show_collision_blanket = true
 
 ---
 
+The `PER_FACE` footprint follows the ray spacing, even below 2 cm. In perspective mode the cell width depends on depth along the camera axis. A 90° horizontal fan looking straight at a flat wall 2 m away spans 4 m. At long range, depth-buffer precision can limit distance accuracy, particularly in perspective mode.
+
+### Checking the physics surface under a moving body
+
+The center ray reports the surface at capture time. A moving rider may already be somewhere else. During physics processing, query a short world-space segment against the current blanket.
+
+```gdscript
+@onready var sensor: ProximitySensor = $ProximitySensor
+@onready var ball: RigidBody3D = $Ball
+
+func _physics_process(_delta: float) -> void:
+	var pos := ball.global_position
+	var support := sensor.intersect_blanket(pos, pos + Vector3.DOWN * 0.4, [ball.get_rid()])
+	if not support.is_empty():
+		print("Support height ", support.position.y, " normal ", support.normal)
+```
+
+`intersect_blanket(from, to, exclude = [])` returns Godot's physics ray dictionary only when this sensor's blanket is the first hit on its physics layer. It returns `{}` otherwise. A dedicated blanket layer prevents unrelated colliders from blocking the query. The blanket updates after physics, so wait for `collision_blanket_updated` before relying on a new mesh.
+
+For a following sensor, allow room on each side for the rider's radius plus travel during sample age and the next physics update. At 5 m/s a 0.5 s delay already costs 2.5 m of coverage. Add margin for turns and frame spikes. Increase grid density when widening the footprint to preserve small terrain features. Per-vertex faces stop at the outer ray centers.
+
+The ball demo uses 17×17 rays across 6.8 m. Its HUD reports the active renderer, frame rate, hits and sample delay. On Android Forward+ it defaults to half-scale 3D rendering and disables the demo light's shadows. Set `android_forward_plus_scale` to 1.0 on the demo root to keep the project's original scale and shadows. The sensor viewport keeps its full grid. Use Mobile for smoother playback on devices where Forward+ is slow.
+
+### Running the regression scene
+
+From the repository root, run `godot --headless --import` followed by `godot --headless --script tests/sensor_test.gd` to test the sensor with synthetic readbacks. The headless dummy renderer pauses automatic captures and manual casts return a miss.
+
+For live checks, open the project in Godot. Run `tests/sensor_checks.tscn` with F6 and leave the controls untouched. Use a real renderer. The scene prints each result, checks 35 conditions and quits with status 0 on success. It covers flat and sloping surfaces, multiple cameras with different ranges, grid footprints, miss cases, 4,096 rays, sample timing, scrolling terrain, both blanket modes and jumping.
+
+With a command-line build, run `godot --path . res://tests/sensor_checks.tscn -- --slow` to cap the ball demo at 4 FPS. Use `--native` instead to keep full resolution on Android Forward+. Optional `--screenshots` saves the demo views in the project root when writable.
+
 ## Inspector Reference
 
 ### Core
-- **`enabled`** — Enables automatic captures. When `false`, `_process()` and internal viewport rendering are completely paused (use `await cast()` / `await cast_all()` manually).
+- **`enabled`** — Enables automatic captures. When `false`, pending captures can finish. Use `await cast()` or `await cast_all()` for new captures.
 - **`target_position`** — Local ray target vector (works like `RayCast3D`).
 - **`cull_mask`** — 3D visual render layers included in sensor detection.
 

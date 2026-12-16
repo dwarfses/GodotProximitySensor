@@ -28,7 +28,14 @@ func run() -> void:
 	root.add_child(sensor)
 
 	# Feed the same packed data layout as a GPU readback, including a partial hit word.
-	var layout := ProximitySensorCompositorEffect._compute_buffer_layout(sensor.grid_size, true, false)
+	var layout := ProximitySensorCompositorEffect._compute_buffer_layout(sensor.grid_size, true, false, true)
+	sensor._request_id += 1
+	layout.stamp = {
+		"id": sensor._request_id, "frame": Engine.get_process_frames(),
+		"usec": Time.get_ticks_usec(), "origin": sensor.position,
+		"blanket_mode": sensor.collision_blanket_mode,
+		"edge_length": sensor.collision_blanket_max_edge_length,
+	}
 	var data := PackedByteArray()
 	data.resize(layout.total_bytes)
 	data.encode_u32(0, 1)
@@ -40,7 +47,7 @@ func run() -> void:
 	check(sensor.last_is_colliding and sensor.last_distance == 0.5, "center readback")
 	check(sensor.get_closest_hit_index() == 1, "nearest hit")
 	sensor._on_rd_readback(data, Vector2i.ONE, layout)
-	check(sensor.last_is_colliding, "discard stale grid")
+	check(sensor.last_is_colliding, "discard duplicate readback")
 	sensor.grid_size = Vector2i.ONE
 	check(not sensor.last_is_colliding and sensor.last_distance == 0.0, "resize clears center")
 	check(not sensor._has_pending_gpu_blanket, "resize discards obsolete triangles")
@@ -60,7 +67,7 @@ func run() -> void:
 	check(not sensor.last_is_colliding, "empty scene returns a miss")
 	if DisplayServer.get_name() != "headless":
 		await check_rendered_plane(sensor)
-	sensor.free()
+	sensor.queue_free()
 
 	var points := PackedVector3Array([Vector3.ZERO, Vector3.RIGHT, Vector3.BACK, Vector3.RIGHT + Vector3.BACK])
 	var normals := PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP])

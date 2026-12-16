@@ -6,9 +6,9 @@ extends Node3D
 ## and surface color from rendered geometry (including vertex-displaced shaders).
 ##
 ## Supports single-ray (1x1) and tiled multi-ray grids (WxH, orthogonal or perspective)
-## from a single camera/SubViewport in one GPU render pass. Uses a zero-stall
+## from a single camera/SubViewport in one GPU render pass. Uses a
 ## RenderingDevice compute CompositorEffect with async readback on Forward+ and
-## Forward Mobile (Godot 4.4–4.8+), with an automatic Compatibility (OpenGL) fallback.
+## Forward Mobile, with an automatic Compatibility (OpenGL) fallback.
 
 signal collision_updated(
 	collision_point: Vector3,
@@ -17,7 +17,12 @@ signal collision_updated(
 	distance: float,
 	colliding: bool
 )
+## Emitted once per completed grid, including manual captures.
 signal grid_updated
+## Center ray changed from a miss to a hit, or from a hit to a miss.
+## These track samples, including manual casts, rather than the enabled flag.
+signal hit_started
+signal hit_ended
 signal collision_blanket_updated(faces: PackedVector3Array)
 signal _readback_completed
 
@@ -88,7 +93,7 @@ static var _shared_compat_quad: QuadMesh
 @export var target_position: Vector3 = Vector3(0.0, -1.0, 0.0):
 	set(value):
 		target_position = value
-		if is_node_ready():
+		if is_node_ready() and not _defer_camera_change():
 			_sync_camera_transform()
 			if _is_vis:
 				_update_visualization()
@@ -96,7 +101,7 @@ static var _shared_compat_quad: QuadMesh
 @export_flags_3d_render var cull_mask: int = 1:
 	set(value):
 		cull_mask = value
-		if is_node_ready():
+		if is_node_ready() and not _defer_camera_change():
 			_update_camera_cull_mask()
 
 @export_group("Multi-Ray Grid")
@@ -111,6 +116,9 @@ static var _shared_compat_quad: QuadMesh
 		_resize_result_arrays()
 		if is_node_ready():
 			_update_viewport_and_projection()
+			_readback_completed.emit() # Release manual callers whose grid was invalidated.
+			if generate_collision_blanket:
+				_collision_blanket_dirty = true
 			if _is_vis:
 				_resize_visualization_multimeshes()
 				_update_visualization()
@@ -126,7 +134,7 @@ static var _shared_compat_quad: QuadMesh
 			else _DEFAULT_ORTHO_SENSOR_SIZE
 		)
 		notify_property_list_changed()
-		if is_node_ready():
+		if is_node_ready() and not _defer_camera_change():
 			_update_viewport_and_projection()
 			_sync_camera_transform()
 			if _is_vis:
@@ -137,7 +145,7 @@ static var _shared_compat_quad: QuadMesh
 @export_range(0.0005, 100.0, 0.005, "or_greater", "suffix:m") var sensor_size: float = _DEFAULT_ORTHO_SENSOR_SIZE:
 	set(value):
 		sensor_size = maxf(value, 0.0005)
-		if is_node_ready():
+		if is_node_ready() and not _defer_camera_change():
 			_update_viewport_and_projection()
 			if _is_vis:
 				_update_visualization()
@@ -146,7 +154,7 @@ static var _shared_compat_quad: QuadMesh
 @export_range(1.0, 170.0, 0.5, "suffix:°") var fov: float = 60.0:
 	set(value):
 		fov = clampf(value, 1.0, 170.0)
-		if is_node_ready():
+		if is_node_ready() and not _defer_camera_change():
 			_update_viewport_and_projection()
 			if _is_vis:
 				_update_visualization()
@@ -155,23 +163,19 @@ static var _shared_compat_quad: QuadMesh
 @export var normal_source: NormalSource = NormalSource.AUTO:
 	set(value):
 		normal_source = value
-		if _compositor_effect != null:
-			_compositor_effect.force_depth_normal = (normal_source == NormalSource.DEPTH_RECONSTRUCTED)
+		if _compositor_effect != null and not _defer_camera_change():
+			_compositor_effect.needs_normal_roughness = (normal_source == NormalSource.AUTO)
 
 @export_range(0.0, 10.0, 0.001, "or_greater", "suffix:s") var update_interval: float = 0.0:
 	set(value):
 		update_interval = maxf(value, 0.0)
 
-@export var async_readback: bool = true:
-	set(value):
-		async_readback = value
-		if _compositor_effect != null:
-			_compositor_effect.async_readback = async_readback
+@export var async_readback: bool = true
 
 @export var unshaded_capture: bool = true:
 	set(value):
 		unshaded_capture = value
-		if _sub_viewport != null:
+		if _sub_viewport != null and not _defer_camera_change():
 			_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
 
 @export_group("Collision Blanket")
@@ -186,11 +190,9 @@ static var _shared_compat_quad: QuadMesh
 @export var collision_blanket_mode: CollisionBlanketMode = CollisionBlanketMode.PER_VERTEX:
 	set(value):
 		collision_blanket_mode = value
-		if is_node_ready():
-			_sync_compositor_blanket_settings()
-			if generate_collision_blanket:
-				_has_pending_gpu_blanket = false
-				_collision_blanket_dirty = true
+		if is_node_ready() and generate_collision_blanket:
+			_has_pending_gpu_blanket = false
+			_collision_blanket_dirty = true
 
 ## Physics collision_layer assigned to the generated Collision Blanket StaticBody3D.
 @export_flags_3d_physics var collision_blanket_layer: int = 1:
@@ -216,11 +218,9 @@ static var _shared_compat_quad: QuadMesh
 @export_range(0.0, 50.0, 0.05, "or_greater", "suffix:m") var collision_blanket_max_edge_length: float = 0.0:
 	set(value):
 		collision_blanket_max_edge_length = maxf(value, 0.0)
-		if is_node_ready():
-			_sync_compositor_blanket_settings()
-			if generate_collision_blanket:
-				_has_pending_gpu_blanket = false
-				_collision_blanket_dirty = true
+		if is_node_ready() and generate_collision_blanket:
+			_has_pending_gpu_blanket = false
+			_collision_blanket_dirty = true
 
 @export var collision_blanket_backface: bool = false:
 	set(value):
@@ -307,6 +307,11 @@ var collision_colors: PackedColorArray = PackedColorArray()
 var collision_distances: PackedFloat32Array = PackedFloat32Array()
 var collision_hits: PackedByteArray = PackedByteArray()
 
+# The render thread echoes the request metadata with the corresponding bytes.
+var _request_id := 0
+var _sample: Dictionary = {}
+var _compat_stamp: Dictionary = {}
+var _discard_before := 0
 var _arrays_initialized: bool = false
 var _sub_viewport: SubViewport
 var _camera_3d: Camera3D
@@ -315,17 +320,11 @@ var _compositor_effect: ProximitySensorCompositorEffect
 var _overlay_mesh_instance: MeshInstance3D
 var _overlay_material: ShaderMaterial
 
+var _camera_settings_dirty := false
 var _target_length: float = 1.0
 var _ray_direction: Vector3 = Vector3.DOWN
 var _elapsed_since_update: float = 0.0
 var _compat_readback_pending: bool = false
-var _compat_cam_transform: Transform3D = Transform3D.IDENTITY
-var _compat_grid_size: Vector2i = Vector2i.ONE
-var _compat_is_perspective: bool = false
-var _compat_cam_far: float = 1.005
-var _compat_sensor_size: float = _DEFAULT_ORTHO_SENSOR_SIZE
-var _compat_fov: float = 60.0
-
 # Batched GPU-instanced MultiMesh debug visualization
 var _vis_root: Node3D
 var _vis_rays_mmi: MultiMeshInstance3D
@@ -390,7 +389,6 @@ func _ready() -> void:
 	_update_viewport_and_projection()
 	_sync_camera_transform()
 	_refresh_visualization_state()
-	_refresh_collision_blanket_state()
 	_apply_enabled_state()
 
 
@@ -400,6 +398,8 @@ func _enter_tree() -> void:
 
 
 func _exit_tree() -> void:
+	_discard_before = _request_id + 1
+	_readback_completed.emit()
 	if _compat_readback_pending and RenderingServer.frame_post_draw.is_connected(_on_compat_frame_post_draw):
 		RenderingServer.frame_post_draw.disconnect(_on_compat_frame_post_draw)
 	_compat_readback_pending = false
@@ -418,7 +418,7 @@ func _process(delta: float) -> void:
 		if _elapsed_since_update < update_interval:
 			return
 		_elapsed_since_update = fmod(_elapsed_since_update, update_interval)
-	_trigger_capture(false)
+	_trigger_capture()
 
 
 func _physics_process(_delta: float) -> void:
@@ -454,6 +454,14 @@ static func _get_shared_vis_material() -> StandardMaterial3D:
 
 
 func _resize_result_arrays() -> void:
+	_discard_before = _request_id + 1
+	_sample = {}
+	_has_pending_gpu_blanket = false
+	last_is_colliding = false
+	last_collision_point = Vector3.ZERO
+	last_collision_normal = Vector3.ZERO
+	last_collision_color = Color.BLACK
+	last_distance = 0.0
 	var count := grid_size.x * grid_size.y
 	collision_points.resize(count)
 	collision_normals.resize(count)
@@ -461,17 +469,10 @@ func _resize_result_arrays() -> void:
 	collision_distances.resize(count)
 	collision_hits.resize(count)
 	collision_hits.fill(0)
-	# resize() preserves the old prefix even when the grid aspect changes.
 	collision_points.fill(Vector3.ZERO)
 	collision_normals.fill(Vector3.ZERO)
 	collision_colors.fill(Color.BLACK)
 	collision_distances.fill(0.0)
-	last_is_colliding = false
-	last_collision_point = Vector3.ZERO
-	last_collision_normal = Vector3.ZERO
-	last_collision_color = Color.BLACK
-	last_distance = 0.0
-	_invalidate_blanket()
 	_arrays_initialized = true
 
 
@@ -503,7 +504,7 @@ func _setup_subviewport_and_camera() -> void:
 	_sub_viewport.positional_shadow_atlas_quad_3 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
 	_sub_viewport.use_occlusion_culling = true
 	# Use linear RGBA16F on Forward+/Mobile (avoids Mobile's 10-bit 0.5x luminance scaling);
-	# use standard RGBA8 on Compatibility for exact 24-bit error-tolerant channel packing.
+	# use standard RGBA8 on Compatibility for exact 18-bit error-tolerant channel packing.
 	_sub_viewport.use_hdr_2d = _use_rd_backend
 	_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
 	add_child(_sub_viewport, false, Node.INTERNAL_MODE_BACK)
@@ -523,30 +524,11 @@ func _setup_subviewport_and_camera() -> void:
 
 func _attach_compositor_effect() -> void:
 	_compositor_effect = ProximitySensorCompositorEffect.new()
-	_compositor_effect.async_readback = async_readback
-	_compositor_effect.force_depth_normal = (normal_source == NormalSource.DEPTH_RECONSTRUCTED)
-	_compositor_effect.grid_size = grid_size
-	_compositor_effect.is_perspective = (projection_mode == ProjectionMode.PERSPECTIVE)
-	_compositor_effect.cam_near = _CAMERA_NEAR
-	_compositor_effect.sensor_size = sensor_size
-	_compositor_effect.fov_deg = fov
+	_compositor_effect.needs_normal_roughness = (normal_source == NormalSource.AUTO)
 	_compositor_effect.result_callback = _on_rd_readback
-	_sync_compositor_blanket_settings()
 	var comp := Compositor.new()
 	comp.compositor_effects = [_compositor_effect]
 	_camera_3d.compositor = comp
-
-
-func _sync_compositor_blanket_settings() -> void:
-	if _compositor_effect == null:
-		return
-	var want_wire := generate_collision_blanket and show_collision_blanket and _should_visualize()
-	_compositor_effect.build_blanket = generate_collision_blanket
-	_compositor_effect.blanket_per_face = (collision_blanket_mode == CollisionBlanketMode.PER_FACE)
-	_compositor_effect.blanket_collect_edges = want_wire
-	_compositor_effect.blanket_max_edge_length = collision_blanket_max_edge_length
-	_compositor_effect.sensor_size = sensor_size
-	_compositor_effect.fov_deg = fov
 
 
 func _setup_compat_overlay() -> void:
@@ -557,8 +539,6 @@ func _setup_compat_overlay() -> void:
 	_overlay_material = ShaderMaterial.new()
 	_overlay_material.shader = _OVERLAY_SHADER
 	_overlay_material.set_shader_parameter(&"expected_vp_size", Vector2(grid_size * _TILE_SIZE))
-	_overlay_material.set_shader_parameter(&"cam_near", _CAMERA_NEAR)
-	_overlay_material.set_shader_parameter(&"cam_far", _camera_3d.far)
 
 	_overlay_mesh_instance = MeshInstance3D.new()
 	_overlay_mesh_instance.mesh = _shared_compat_quad
@@ -566,8 +546,8 @@ func _setup_compat_overlay() -> void:
 	_overlay_mesh_instance.extra_cull_margin = 16384.0
 	_overlay_mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_overlay_mesh_instance.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
-	# Visible to all layers so cull_mask changes never hide it from the sensor camera;
-	# vertex shader clips it offscreen for every viewport whose size doesn't match this sensor.
+	# A sensor can sample any nonempty mask. The vertex shader rejects quads
+	# from different viewport sizes and camera positions.
 	_overlay_mesh_instance.layers = 1048575
 	_camera_3d.add_child(_overlay_mesh_instance)
 
@@ -586,14 +566,17 @@ func _update_viewport_and_projection() -> void:
 	_camera_3d.size = sensor_size
 	_camera_3d.fov = fov
 
-	if _compositor_effect != null:
-		_compositor_effect.grid_size = grid_size
-		_compositor_effect.is_perspective = is_persp
-		_compositor_effect.cam_near = _CAMERA_NEAR
-		_compositor_effect.sensor_size = sensor_size
-		_compositor_effect.fov_deg = fov
 	if _overlay_material != null:
 		_overlay_material.set_shader_parameter(&"expected_vp_size", Vector2(vp_size))
+
+
+# Keep the pending viewport render consistent with its capture metadata.
+# A second request in the same frame may still replace the entire capture.
+func _defer_camera_change() -> bool:
+	if _sub_viewport.render_target_update_mode != SubViewport.UPDATE_ONCE:
+		return false
+	_camera_settings_dirty = true
+	return true
 
 
 func _can_render() -> bool:
@@ -603,8 +586,8 @@ func _can_render() -> bool:
 
 func _apply_enabled_state() -> void:
 	set_process(enabled and _can_render())
-	if not enabled and _sub_viewport != null:
-		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	# Disabling stops new automatic captures. Allow any requested UPDATE_ONCE
+	# to finish so manual callers always receive their result.
 	if _compositor_effect != null:
 		_compositor_effect.enabled = true
 
@@ -635,8 +618,6 @@ func _sync_camera_transform() -> bool:
 	var cam_far := maxf(_target_length, _CAMERA_NEAR + 0.001) if is_persp else (_target_length + _CAMERA_NEAR)
 	if not is_equal_approx(_camera_3d.far, cam_far):
 		_camera_3d.far = cam_far
-		if _overlay_material != null:
-			_overlay_material.set_shader_parameter(&"cam_far", cam_far)
 
 	# For Orthogonal: shift backwards by _CAMERA_NEAR so near plane lies exactly on global_position.
 	# For Perspective: keep camera origin at global_position so all diverging rays originate there.
@@ -656,108 +637,89 @@ static func _safe_look_at(node: Node3D, target: Vector3) -> void:
 	node.look_at(target, up)
 
 
-static func _compute_ray_view_endpoints(
-	rx: int,
-	ry: int,
-	g_size: Vector2i,
-	is_persp: bool,
-	s_size: float,
-	fov_deg: float,
-	cam_far: float
-) -> Array[Vector3]:
-	var gx := float(g_size.x)
-	var gy := float(g_size.y)
-	var aspect := gx / gy
-	var u := (float(rx) + 0.5) / gx
-	var v := (float(ry) + 0.5) / gy
+# Both projections use square pixels, with size or FOV along the longer axis.
+# Compute the far-plane pitch once per grid, without a temporary Array per ray.
+static func _ray_pitch(grid: Vector2i, perspective: bool, size: float, angle: float, far_z: float) -> float:
+	var span := 2.0 * far_z * tan(deg_to_rad(angle * 0.5)) if perspective else size
+	return span / float(maxi(grid.x, grid.y))
 
-	if is_persp:
-		var tan_hx: float
-		var tan_hy: float
-		if g_size.x >= g_size.y:
-			tan_hx = tan(deg_to_rad(fov_deg * 0.5))
-			tan_hy = tan_hx / aspect
-		else:
-			tan_hy = tan(deg_to_rad(fov_deg * 0.5))
-			tan_hx = tan_hy * aspect
-		var nx := u * 2.0 - 1.0
-		var ny := 1.0 - v * 2.0
-		var end_v := Vector3(nx * tan_hx * cam_far, ny * tan_hy * cam_far, -cam_far)
-		return [Vector3.ZERO, end_v]
-	else:
-		var ortho_w: float
-		var ortho_h: float
-		if g_size.x >= g_size.y:
-			ortho_w = s_size
-			ortho_h = s_size / aspect
-		else:
-			ortho_h = s_size
-			ortho_w = s_size * aspect
-		var vx := (u - 0.5) * ortho_w
-		var vy := (0.5 - v) * ortho_h
-		return [Vector3(vx, vy, -_CAMERA_NEAR), Vector3(vx, vy, -cam_far)]
 
 #endregion
 
 
 #region Capture & Readback
 
-func _trigger_capture(priority: bool) -> void:
-	if not _sync_camera_transform():
-		_apply_empty_results()
-		return
+func _trigger_capture() -> int:
+	if _camera_settings_dirty:
+		_camera_settings_dirty = false
+		_update_viewport_and_projection()
+		_update_camera_cull_mask()
+		_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
+		if _compositor_effect != null:
+			_compositor_effect.needs_normal_roughness = (normal_source == NormalSource.AUTO)
+	_request_id += 1
+	var stamp := {
+		"id": _request_id,
+		"frame": Engine.get_process_frames(),
+		"usec": Time.get_ticks_usec(),
+		"origin": global_position,
+		"blanket_mode": collision_blanket_mode,
+		"edge_length": collision_blanket_max_edge_length,
+	}
+	if not _sync_camera_transform() or not _can_render() or _camera_3d.cull_mask == 0:
+		_apply_empty_results(stamp)
+		return stamp.id
 
+	# Both backends and the deferred physics update must use the same pose and
+	# projection, even if the node has moved or been reconfigured on delivery.
+	stamp.grid = grid_size
+	stamp.camera = _camera_3d.global_transform
+	stamp.far_z = _camera_3d.far
+	stamp.perspective = projection_mode == ProjectionMode.PERSPECTIVE
+	stamp.span = sensor_size
+	stamp.angle = fov
 	if _use_rd_backend:
 		if _compositor_effect == null:
 			_attach_compositor_effect()
-		if priority:
-			_compositor_effect.request_priority_readback()
+		stamp.near_z = _CAMERA_NEAR
+		stamp.depth_normal = normal_source == NormalSource.DEPTH_RECONSTRUCTED
+		stamp.async_copy = async_readback
+		stamp.blanket = generate_collision_blanket
+		stamp.per_face = collision_blanket_mode == CollisionBlanketMode.PER_FACE
+		stamp.wire = _vis_blanket_wire_mi != null
+		RenderingServer.call_on_render_thread(_compositor_effect.submit.bind(stamp))
 		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	else:
-		if _compat_readback_pending:
-			return
-		_compat_readback_pending = true
-		_compat_cam_transform = _camera_3d.global_transform
-		_compat_grid_size = grid_size
-		_compat_is_perspective = (projection_mode == ProjectionMode.PERSPECTIVE)
-		_compat_cam_far = _camera_3d.far
-		_compat_sensor_size = sensor_size
-		_compat_fov = fov
+		_compat_stamp = stamp
 		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-		RenderingServer.frame_post_draw.connect(_on_compat_frame_post_draw, CONNECT_ONE_SHOT)
+		if not _compat_readback_pending:
+			_compat_readback_pending = true
+			RenderingServer.frame_post_draw.connect(_on_compat_frame_post_draw, CONNECT_ONE_SHOT)
+	return stamp.id
 
 
-func _invalidate_blanket() -> void:
+func _apply_empty_results(stamp: Dictionary) -> void:
 	_has_pending_gpu_blanket = false
-	_pending_gpu_faces = PackedVector3Array()
-	_pending_gpu_edges = PackedVector3Array()
-	_collision_blanket_dirty = generate_collision_blanket
-	_last_blanket_checksum = NAN
-
-
-func _apply_empty_results() -> void:
-	_invalidate_blanket()
-	var count := grid_size.x * grid_size.y
-	if collision_points.size() != count:
-		_resize_result_arrays()
-	for i in count:
-		collision_points[i] = global_position
-		collision_normals[i] = Vector3.ZERO
-		collision_colors[i] = Color.BLACK
-		collision_distances[i] = 0.0
-		collision_hits[i] = 0
-	_finalize_grid_update()
+	collision_points.fill(stamp.origin)
+	collision_normals.fill(Vector3.ZERO)
+	collision_colors.fill(Color.BLACK)
+	collision_distances.fill(0.0)
+	collision_hits.fill(0)
+	_finalize_grid_update(stamp)
 
 
 func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dictionary) -> void:
 	if not is_inside_tree():
 		return
-	if active_grid != grid_size:
-		return # Discard stale frame from before grid_size changed.
-
-	var n: int = layout["n"]
-	if bytes.size() < int(layout["total_bytes"]):
+	var stamp: Dictionary = layout.stamp
+	if stamp.id < _discard_before or stamp.id <= get_sample_id():
 		return
+	if active_grid != grid_size or bytes.is_empty() or bytes.size() < int(layout["total_bytes"]):
+		# Never strand an awaiting manual cast on a failed GPU submission.
+		push_error("ProximitySensor could not read the requested GPU grid.")
+		_apply_empty_results(stamp)
+		return
+	var n: int = layout["n"]
 
 	# Zero-loop C++ bulk unpack directly from GPU Struct-of-Arrays output buffer.
 	var off_pts := int(layout["off_pts"]) * 4
@@ -772,7 +734,9 @@ func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dict
 	collision_distances = bytes.slice(off_dist, off_dist + n * 4).to_float32_array()
 	collision_hits = bytes.slice(off_hits, off_hits + n)
 
-	if layout["want_blanket"]:
+	if (layout["want_blanket"] and generate_collision_blanket
+			and stamp.blanket_mode == collision_blanket_mode
+			and stamp.edge_length == collision_blanket_max_edge_length):
 		var tri_count := mini(bytes.decode_u32(0), int(layout["max_tris"]))
 		var off_faces := int(layout["off_faces"]) * 4
 		if tri_count > 0:
@@ -793,64 +757,53 @@ func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dict
 	else:
 		_has_pending_gpu_blanket = false
 
-	_finalize_grid_update()
+	_finalize_grid_update(stamp)
 
 
 func _on_compat_frame_post_draw() -> void:
 	_compat_readback_pending = false
 	if not is_inside_tree() or _sub_viewport == null:
 		return
-	if _compat_grid_size != grid_size:
+	if _compat_stamp.grid != grid_size or _compat_stamp.id < _discard_before or _compat_stamp.id <= get_sample_id():
 		return
 
 	var tex := _sub_viewport.get_texture()
-	if tex == null:
-		return
-	var img := tex.get_image()
-	if img == null or img.get_width() < _compat_grid_size.x * _TILE_SIZE or img.get_height() < _compat_grid_size.y * _TILE_SIZE:
+	var img := tex.get_image() if tex != null else null
+	if img == null or img.get_size() != grid_size * _TILE_SIZE:
+		push_error("ProximitySensor could not read the requested viewport.")
+		_apply_empty_results(_compat_stamp)
 		return
 
-	var gx := _compat_grid_size.x
-	var gy := _compat_grid_size.y
-	var count := gx * gy
-	if collision_points.size() != count:
-		_resize_result_arrays()
-
-	var cam_xf := _compat_cam_transform
+	var gx := grid_size.x
+	var gy := grid_size.y
+	var cam_xf: Transform3D = _compat_stamp.camera
+	var far_z: float = _compat_stamp.far_z
+	var perspective: bool = _compat_stamp.perspective
 	var ray_dir_fallback := (-cam_xf.basis.z).normalized()
-	var depth_range := maxf(_compat_cam_far - _CAMERA_NEAR, 1e-6)
+	var depth_range := maxf(far_z - _CAMERA_NEAR, 1e-6)
 
+	var pitch := _ray_pitch(grid_size, perspective, _compat_stamp.span, _compat_stamp.angle, far_z)
 	for ry in gy:
 		var py := ry * _TILE_SIZE
+		var vy := (gy * 0.5 - ry - 0.5) * pitch
 		for rx in gx:
 			var px := rx * _TILE_SIZE
 			var idx := ry * gx + rx
-
-			var p_depth_hi := img.get_pixel(px, py)
-			var p_depth_lo := img.get_pixel(px + 1, py + 1)
-			var p_normal := img.get_pixel(px + 1, py)
-			var p_color := img.get_pixel(px + 2, py)
-			var p_hit := img.get_pixel(px, py + 1)
-
-			var hit := p_hit.r > 0.5
-			var endpoints := _compute_ray_view_endpoints(
-				rx, ry, _compat_grid_size, _compat_is_perspective,
-				_compat_sensor_size, _compat_fov, _compat_cam_far
-			)
-			var start_v := endpoints[0]
-			var end_v := endpoints[1]
-
-			if hit:
-				var norm_depth := _unpack_24bit_split(p_depth_hi, p_depth_lo)
-				var linear_z := _CAMERA_NEAR + norm_depth * depth_range
+			var end_v := Vector3((rx + 0.5 - gx * 0.5) * pitch, vy, -far_z)
+			if img.get_pixel(px, py + 1).r > 0.5:
+				var depth := _unpack_24bit_split(img.get_pixel(px, py), img.get_pixel(px + 1, py + 1))
+				var p_normal := img.get_pixel(px + 1, py)
+				var p_color := img.get_pixel(px + 2, py)
+				# The overlay encodes near as 1 and far as 0 on both depth conventions.
+				var linear_z := far_z - depth * depth_range
 				var view_pos: Vector3
 				var dist: float
-				if _compat_is_perspective:
-					var frac := linear_z / maxf(_compat_cam_far, 1e-6)
+				if perspective:
+					var frac := _CAMERA_NEAR / (_CAMERA_NEAR + depth * depth_range)
 					view_pos = end_v * frac
 					dist = view_pos.length()
 				else:
-					view_pos = Vector3(start_v.x, start_v.y, -linear_z)
+					view_pos = Vector3(end_v.x, end_v.y, -linear_z)
 					dist = maxf(linear_z - _CAMERA_NEAR, 0.0)
 
 				collision_points[idx] = cam_xf * view_pos
@@ -865,12 +818,12 @@ func _on_compat_frame_post_draw() -> void:
 				collision_colors[idx] = Color(p_color.r, p_color.g, p_color.b, 1.0)
 			else:
 				collision_points[idx] = cam_xf * end_v
-				collision_distances[idx] = end_v.length() if _compat_is_perspective else maxf(_compat_cam_far - _CAMERA_NEAR, 0.0)
+				collision_distances[idx] = end_v.length() if perspective else maxf(far_z - _CAMERA_NEAR, 0.0)
 				collision_hits[idx] = 0
 				collision_normals[idx] = Vector3.ZERO
 				collision_colors[idx] = Color.BLACK
 
-	_finalize_grid_update()
+	_finalize_grid_update(_compat_stamp)
 
 
 static func _unpack_24bit_split(hi: Color, lo: Color) -> float:
@@ -884,8 +837,12 @@ static func _unpack_24bit_split(hi: Color, lo: Color) -> float:
 	return float(scaled) / 16777215.0
 
 
-func _finalize_grid_update() -> void:
-	var center_idx := (grid_size.y >> 1) * grid_size.x + (grid_size.x >> 1)
+func _finalize_grid_update(stamp: Dictionary) -> void:
+	_sample = stamp
+	_sample["latency_ms"] = (Time.get_ticks_usec() - int(stamp.usec)) / 1000.0
+	_sample["latency_frames"] = Engine.get_process_frames() - int(stamp.frame)
+	var was_hit := last_is_colliding
+	var center_idx := get_center_ray_index()
 	if center_idx >= 0 and center_idx < collision_points.size():
 		last_is_colliding = collision_hits[center_idx] != 0
 		last_collision_point = collision_points[center_idx]
@@ -906,6 +863,11 @@ func _finalize_grid_update() -> void:
 		last_distance,
 		last_is_colliding
 	)
+	if was_hit != last_is_colliding:
+		if last_is_colliding:
+			hit_started.emit()
+		else:
+			hit_ended.emit()
 	grid_updated.emit()
 	_readback_completed.emit()
 
@@ -922,18 +884,51 @@ func cast() -> Array:
 		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
 	if not is_node_ready():
 		await ready
-	if not _sync_camera_transform() or not _can_render():
-		_apply_empty_results()
-		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
-
-	_trigger_capture(true)
-	await _readback_completed
+	# Older automatic readbacks must not satisfy a new manual request.
+	var requested := _trigger_capture()
+	while get_sample_id() < requested and requested >= _discard_before:
+		await _readback_completed
 	return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
 
 
-## Triggers a sensor capture and awaits the full multi-ray grid result dictionary.
+## Requests a capture and returns an independent copy. See get_snapshot().
 func cast_all() -> Dictionary:
 	await cast()
+	return get_snapshot()
+
+
+## Sequence number of the most recent completed capture. Zero means no sample.
+## Requests coalesced in a single frame can leave gaps.
+func get_sample_id() -> int:
+	return _sample.get("id", 0)
+
+
+## Milliseconds since capture was requested, including GPU and delivery delay.
+## Returns -1 before the first sample or after resizing the grid.
+func get_sample_age_ms() -> float:
+	if _sample.is_empty():
+		return -1.0
+	return (Time.get_ticks_usec() - int(_sample.usec)) / 1000.0
+
+
+## Request-to-result delay, measured in process frames. -1 if unavailable.
+func get_latency_frames() -> int:
+	return _sample.get("latency_frames", -1)
+
+
+## Request-to-result delay in milliseconds, including the wait for rendering.
+func get_latency_ms() -> float:
+	return _sample.get("latency_ms", -1.0)
+
+
+## Sensor world position when the last capture was requested. Null before capture.
+func get_sample_origin() -> Variant:
+	return _sample.get("origin")
+
+
+## Independent snapshot of the latest grid. No new render. Usable while disabled.
+## Prefer the packed arrays directly in tight loops to avoid copying.
+func get_snapshot() -> Dictionary:
 	return {
 		"points": collision_points.duplicate(),
 		"normals": collision_normals.duplicate(),
@@ -941,7 +936,62 @@ func cast_all() -> Dictionary:
 		"distances": collision_distances.duplicate(),
 		"hits": collision_hits.duplicate(),
 		"grid_size": grid_size,
+		"sample_id": get_sample_id(),
+		"origin": get_sample_origin(),
+		"latency_ms": get_latency_ms(),
+		"latency_frames": get_latency_frames(),
+		"capture_usec": _sample.get("usec", 0),
 	}
+
+
+## Center ray used by the legacy single-ray API. Even grids round down/right.
+func get_center_ray_index() -> int:
+	return get_ray_index(grid_size.x >> 1, grid_size.y >> 1)
+
+
+## Reads the last sample even while disabled. -1 selects the center.
+## Returns an empty dictionary for a miss, invalid index or missing sample.
+func get_hit(index: int = -1) -> Dictionary:
+	if index == -1:
+		index = get_center_ray_index()
+	if index < 0 or index >= collision_hits.size() or collision_hits[index] == 0:
+		return {}
+	return {
+		"index": index,
+		"cell": Vector2i(index % grid_size.x, index / grid_size.x),
+		"point": collision_points[index],
+		"normal": collision_normals[index],
+		"color": collision_colors[index],
+		"distance": collision_distances[index],
+		"sample_id": get_sample_id(),
+	}
+
+
+## Grid coordinates are zero-based. Out-of-bounds cells never wrap to another row.
+func get_hit_at(x: int, y: int) -> Dictionary:
+	if x < 0 or x >= grid_size.x or y < 0 or y >= grid_size.y:
+		return {}
+	return get_hit(get_ray_index(x, y))
+
+
+## Hit with the shortest ray distance. Empty if every ray missed.
+func get_closest_hit() -> Dictionary:
+	var index := get_closest_hit_index()
+	return get_hit(index) if index >= 0 else {}
+
+
+## Fraction of the last grid that hit, including manual samples.
+func get_hit_fraction() -> float:
+	return float(collision_hits.count(1)) / get_ray_count()
+
+
+## Indices of hit rays in row-major order. Optionally limit the ray distance.
+func get_hit_indices(max_distance: float = INF) -> PackedInt32Array:
+	var indices := PackedInt32Array()
+	for i in collision_hits.size():
+		if collision_hits[i] != 0 and collision_distances[i] <= max_distance:
+			indices.append(i)
+	return indices
 
 
 func get_collision_point() -> Variant:
@@ -1017,22 +1067,13 @@ func get_ray_collision_distance(index: int) -> float:
 
 
 func get_any_colliding() -> bool:
-	if not enabled:
-		return false
-	for h in collision_hits:
-		if h != 0:
-			return true
-	return false
+	return enabled and collision_hits.has(1)
 
 
 func get_hit_count() -> int:
 	if not enabled:
 		return 0
-	var hits := 0
-	for h in collision_hits:
-		if h != 0:
-			hits += 1
-	return hits
+	return collision_hits.count(1)
 
 
 ## Returns the flat index of the closest colliding ray, or -1 if no ray is colliding.
@@ -1044,6 +1085,17 @@ func get_closest_hit_index() -> int:
 			best_dist = collision_distances[i]
 			best_idx = i
 	return best_idx
+
+
+## Casts a world-space segment against the active physics layer. Call during
+## _physics_process. Returns Godot's ray result only if this blanket is the
+## first surface. Use a dedicated layer or exclude the rider's RID.
+func intersect_blanket(from: Vector3, to: Vector3, exclude: Array[RID] = []) -> Dictionary:
+	if not is_inside_tree() or _blanket_body == null or _blanket_faces.is_empty():
+		return {}
+	var query := PhysicsRayQueryParameters3D.create(from, to, collision_blanket_layer, exclude)
+	var hit := get_world_3d().direct_space_state.intersect_ray(query)
+	return hit if hit.get("collider") == _blanket_body else {}
 
 
 ## Returns the generated stationary StaticBody3D when `generate_collision_blanket` is enabled.
@@ -1080,8 +1132,15 @@ func _refresh_collision_blanket_state() -> void:
 		_teardown_collision_blanket_wireframe()
 
 	set_physics_process(generate_collision_blanket)
-	_sync_compositor_blanket_settings()
-	_invalidate_blanket()
+	if generate_collision_blanket:
+		_has_pending_gpu_blanket = false
+		_collision_blanket_dirty = true
+	else:
+		_has_pending_gpu_blanket = false
+		_pending_gpu_faces = PackedVector3Array()
+		_pending_gpu_edges = PackedVector3Array()
+		_collision_blanket_dirty = false
+		_last_blanket_checksum = NAN
 
 
 func _setup_collision_blanket_body() -> void:
@@ -1167,36 +1226,36 @@ func _apply_collision_blanket_update() -> void:
 	else:
 		# Compatibility (OpenGL) fallback (or first frame after toggling settings).
 		var dominant_grid := float(maxi(grid_size.x, grid_size.y))
-		var base_cell_size := maxf(sensor_size / dominant_grid, 0.02)
-		var cam_basis := _camera_3d.global_basis if _camera_3d != null else global_basis
-		var is_persp := (projection_mode == ProjectionMode.PERSPECTIVE)
+		var base_cell_size := float(_sample.get("span", sensor_size)) / dominant_grid
+		var camera: Transform3D = _sample.get("camera", Transform3D.IDENTITY)
+		var is_persp: bool = _sample.get("perspective", false)
 		var built := ProximitySensorCollisionBlanket.build(
 			grid_size,
 			collision_points,
 			collision_normals,
 			collision_hits,
-			-_ray_direction,
+			camera.basis.z,
 			collision_blanket_mode,
 			collision_blanket_max_edge_length,
 			want_wire,
-			cam_basis,
+			camera.basis,
 			base_cell_size,
 			is_persp,
 			collision_distances,
-			fov
+			_sample.get("angle", fov)
 		)
 		faces = built["faces"]
 		edges = built["edges"]
 
-	_blanket_faces = faces
-
-	# Keep StaticBody3D pinned at world identity and update faces only.
-	_blanket_body.global_transform = Transform3D.IDENTITY
-	_blanket_shape.set_faces(faces)
-	if not Engine.is_editor_hint() and faces.size() >= 3:
-		_wake_overlapping_bodies_if_changed(faces)
-	collision_blanket_updated.emit(faces)
-
+	# Avoid rebuilding the physics acceleration structure for identical faces.
+	if faces != _blanket_faces:
+		_blanket_faces = faces
+		_blanket_body.global_transform = Transform3D.IDENTITY
+		_blanket_shape.set_faces(faces)
+		if faces.is_empty():
+			_last_blanket_checksum = NAN
+		elif not Engine.is_editor_hint():
+			_wake_overlapping_bodies_if_changed(faces)
 	if want_wire:
 		_vis_blanket_wire_mi.global_transform = Transform3D.IDENTITY
 		_vis_blanket_wire_mesh.clear_surfaces()
@@ -1205,6 +1264,9 @@ func _apply_collision_blanket_update() -> void:
 			arrays.resize(Mesh.ARRAY_MAX)
 			arrays[Mesh.ARRAY_VERTEX] = edges
 			_vis_blanket_wire_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+
+	# Callbacks may disable the blanket and release the wireframe immediately.
+	collision_blanket_updated.emit(faces)
 
 
 func _wake_overlapping_bodies_if_changed(faces: PackedVector3Array) -> void:
@@ -1275,8 +1337,7 @@ func _refresh_visualization_state() -> void:
 		if _is_vis:
 			_disable_visualization()
 	_update_camera_cull_mask()
-	if show_collision_blanket:
-		_refresh_collision_blanket_state()
+	_refresh_collision_blanket_state()
 
 
 func _disable_visualization() -> void:
@@ -1481,14 +1542,14 @@ func _update_visualization() -> void:
 	var zero_xf := Transform3D(Basis.from_scale(Vector3.ZERO), Vector3.ZERO)
 	var has_results := collision_points.size() == count
 
+	var pitch := _ray_pitch(grid_size, is_persp, sensor_size, fov, cam_far)
 	for ry in gy:
+		var vy := (gy * 0.5 - ry - 0.5) * pitch
 		for rx in gx:
 			var idx := ry * gx + rx
-			var endpoints := _compute_ray_view_endpoints(
-				rx, ry, grid_size, is_persp, sensor_size, fov, cam_far
-			)
-			var start_local := endpoints[0]
-			var end_local := endpoints[1]
+			var vx := (rx + 0.5 - gx * 0.5) * pitch
+			var start_local := Vector3.ZERO if is_persp else Vector3(vx, vy, -_CAMERA_NEAR)
+			var end_local := Vector3(vx, vy, -cam_far)
 			var hit := has_results and collision_hits[idx] != 0
 			var col := ray_hit_color if hit else ray_color
 
