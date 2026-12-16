@@ -496,8 +496,8 @@ var _params_ubo: RID
 var _out_buffer_bytes: int = 0
 var _owns_shared_ref: bool = false
 var _disposed: bool = false
-var _readback_in_flight: bool = false
-var _force_next_readback: bool = false
+# A submission is immutable once passed to the render thread.
+var _submission: Dictionary = {}
 var _ubo_bytes: PackedByteArray = PackedByteArray()
 
 var _u_depth: RDUniform
@@ -537,8 +537,9 @@ func _init() -> void:
 	_rd = RenderingServer.get_rendering_device()
 
 
-func request_priority_readback() -> void:
-	_force_next_readback = true
+func submit(stamp: Dictionary) -> void:
+	# Multiple UPDATE_ONCE requests in one frame render only the newest pose.
+	_submission = stamp
 
 
 func dispose() -> void:
@@ -671,7 +672,7 @@ func _ensure_resources_on_render_thread(required_bytes: int) -> bool:
 
 
 func _render_callback(_effect_callback_type: int, render_data: RenderData) -> void:
-	if _disposed or _rd == null:
+	if _disposed or _rd == null or _submission.is_empty():
 		return
 
 	var rsb := render_data.get_render_scene_buffers() as RenderSceneBuffersRD
@@ -684,6 +685,8 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	var want_blanket := build_blanket
 	var want_edges := blanket_collect_edges
 	var layout := _compute_buffer_layout(active_grid, want_blanket, want_edges)
+	layout["stamp"] = _submission
+	_submission = {}
 	var required_bytes: int = layout["total_bytes"]
 	if not _ensure_resources_on_render_thread(required_bytes):
 		return
@@ -790,19 +793,17 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 
 	_rd.compute_list_end()
 
-	if not async_readback:
-		var sync_bytes := _rd.buffer_get_data(_out_buffer)
-		_force_next_readback = false
-		if not _disposed and result_callback.is_valid():
-			result_callback.call_deferred(sync_bytes, active_grid, layout)
-	elif not _readback_in_flight or _force_next_readback:
-		_readback_in_flight = true
-		_force_next_readback = false
-		_rd.buffer_get_data_async(_out_buffer, _on_async_readback.bind(active_grid, layout))
+	# Each asynchronous copy captures this dispatch before the next buffer clear.
+	# Keeping only one copy in flight used to discard intermediate GPU results.
+	if async_readback:
+		var err := _rd.buffer_get_data_async(_out_buffer, _on_async_readback.bind(active_grid, layout))
+		if err == OK:
+			return
+		push_warning("ProximitySensor async copy failed (%s), reading synchronously." % error_string(err))
+	_on_async_readback(_rd.buffer_get_data(_out_buffer), active_grid, layout)
 
 
 func _on_async_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dictionary) -> void:
-	_readback_in_flight = false
 	if _disposed or bytes.size() < int(layout["total_bytes"]):
 		return
 	if result_callback.is_valid():

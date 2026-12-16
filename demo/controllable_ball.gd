@@ -11,6 +11,8 @@ extends Node3D
 @export var sensor_height_offset: float = 2.6
 @export var camera_offset: Vector3 = Vector3(0.0, 3.6, 5.8)
 @export var camera_follow_speed: float = 6.0
+## Demo-only pixel budget. Set to 1.0 to keep the project's resolution and shadows.
+@export_range(0.25, 1.0, 0.05) var android_forward_plus_scale: float = 0.5
 
 @onready var ball: RigidBody3D = $Ball
 @onready var sensor: ProximitySensor = $ProximitySensor
@@ -21,10 +23,20 @@ extends Node3D
 
 var _terrain_snap_step: float = 0.25
 var _mesh_ready: bool = false
+var _jump_requested := false
 var _spawn_pos: Vector3
+var _original_scale := -1.0
+var _original_shadows := false
 
 
 func _ready() -> void:
+	if (OS.has_feature("android") and RenderingServer.get_current_rendering_method() == "forward_plus"
+			and android_forward_plus_scale < 1.0):
+		# Only the demo camera needs fewer pixels. Sensor grid resolution is independent.
+		_original_scale = get_viewport().scaling_3d_scale
+		get_viewport().scaling_3d_scale = minf(_original_scale, android_forward_plus_scale)
+		_original_shadows = $DirectionalLight3D.shadow_enabled
+		$DirectionalLight3D.shadow_enabled = false
 	_spawn_pos = ball.global_position
 	# Compute exact vertex grid step so snapping the terrain plane never causes vertex swimming.
 	var pm := terrain_mesh.mesh as PlaneMesh
@@ -42,6 +54,13 @@ func _ready() -> void:
 		ball.freeze = false
 		_mesh_ready = true
 	_update_hud()
+
+
+func _exit_tree() -> void:
+	if _original_scale > 0.0:
+		get_viewport().scaling_3d_scale = _original_scale
+		$DirectionalLight3D.shadow_enabled = _original_shadows
+		_original_scale = -1.0
 
 
 func _on_first_collision_blanket(faces: PackedVector3Array) -> void:
@@ -81,10 +100,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_R:
 			_reset_ball()
 		KEY_SPACE:
-			if _mesh_ready and sensor.last_is_colliding:
-				var height_above_ground := ball.global_position.y - sensor.last_collision_point.y
-				if height_above_ground <= 0.65:
-					ball.apply_central_impulse(Vector3.UP * jump_impulse)
+			_jump_requested = _mesh_ready
 
 
 func _reset_ball() -> void:
@@ -108,6 +124,15 @@ func _physics_process(_delta: float) -> void:
 	if sensor.last_is_colliding and ball.global_position.y < sensor.last_collision_point.y - 3.0:
 		_reset_ball()
 		return
+
+	# A delayed center ray can be over a different hill. Test the actual
+	# physics surface beneath the ball before allowing a jump.
+	if _jump_requested:
+		_jump_requested = false
+		var pos := ball.global_position
+		var ground := sensor.intersect_blanket(pos, pos + Vector3.DOWN * 0.40, [ball.get_rid()])
+		if not ground.is_empty() and ball.linear_velocity.y < 1.0:
+			ball.apply_central_impulse(Vector3.UP * jump_impulse)
 
 	# Keyboard WASD + Arrow keys movement.
 	var input_dir := Vector2.ZERO
@@ -168,11 +193,16 @@ func _update_hud() -> void:
 	var tris := sensor.get_collision_blanket_faces().size() / 3
 	var blanket_status := "%s (%d tris)" % [mode_label, tris] if sensor.generate_collision_blanket else "OFF"
 	var speed := ball.linear_velocity.length()
+	var delay := "waiting"
+	if sensor.get_sample_id() > 0:
+		delay = "%.1f ms (%d frames)" % [sensor.get_latency_ms(), sensor.get_latency_frames()]
 	hud_label.text = (
 		"WASD / Arrows: Roll  |  Space: Jump  |  R: Reset\n"
 		+ "1: Per Vertex (Triangle)  |  2: Per Face (Square)  |  V: Rays  |  C: Blanket\n"
-		+ "Collision Blanket: %s  |  Speed: %.1f m/s"
-	) % [blanket_status, speed]
+		+ "Collision Blanket: %s  |  Speed: %.1f m/s\n"
+		+ "%d FPS  |  %d/%d hits  |  Sample delay: %s"
+	) % [blanket_status, speed, Engine.get_frames_per_second(),
+		sensor.get_hit_count(), sensor.get_ray_count(), delay]
 
 	if color_swatch != null and sensor.last_is_colliding:
 		color_swatch.color = sensor.last_collision_color

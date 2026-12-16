@@ -6,9 +6,9 @@ extends Node3D
 ## and surface color from rendered geometry (including vertex-displaced shaders).
 ##
 ## Supports single-ray (1x1) and tiled multi-ray grids (WxH, orthogonal or perspective)
-## from a single camera/SubViewport in one GPU render pass. Uses a zero-stall
+## from a single camera/SubViewport in one GPU render pass. Uses a
 ## RenderingDevice compute CompositorEffect with async readback on Forward+ and
-## Forward Mobile (Godot 4.3–4.8+), with an automatic Compatibility (OpenGL) fallback.
+## Forward Mobile, with an automatic Compatibility (OpenGL) fallback.
 
 signal collision_updated(
 	collision_point: Vector3,
@@ -17,7 +17,12 @@ signal collision_updated(
 	distance: float,
 	colliding: bool
 )
+## Emitted once per completed grid, including manual captures.
 signal grid_updated
+## Center ray changed from a miss to a hit, or from a hit to a miss.
+## These track samples, including manual casts, rather than the enabled flag.
+signal hit_started
+signal hit_ended
 signal collision_blanket_updated(faces: PackedVector3Array)
 signal _readback_completed
 
@@ -111,6 +116,9 @@ static var _shared_compat_quad: QuadMesh
 		_resize_result_arrays()
 		if is_node_ready():
 			_update_viewport_and_projection()
+			_readback_completed.emit() # Release manual callers whose grid was invalidated.
+			if generate_collision_blanket:
+				_collision_blanket_dirty = true
 			if _is_vis:
 				_resize_visualization_multimeshes()
 				_update_visualization()
@@ -307,6 +315,11 @@ var collision_colors: PackedColorArray = PackedColorArray()
 var collision_distances: PackedFloat32Array = PackedFloat32Array()
 var collision_hits: PackedByteArray = PackedByteArray()
 
+# The render thread echoes the request metadata with the corresponding bytes.
+var _request_id := 0
+var _sample: Dictionary = {}
+var _compat_stamp: Dictionary = {}
+var _discard_before := 0
 var _arrays_initialized: bool = false
 var _sub_viewport: SubViewport
 var _camera_3d: Camera3D
@@ -400,6 +413,8 @@ func _enter_tree() -> void:
 
 
 func _exit_tree() -> void:
+	_discard_before = _request_id + 1
+	_readback_completed.emit()
 	if _compat_readback_pending and RenderingServer.frame_post_draw.is_connected(_on_compat_frame_post_draw):
 		RenderingServer.frame_post_draw.disconnect(_on_compat_frame_post_draw)
 	_compat_readback_pending = false
@@ -418,7 +433,7 @@ func _process(delta: float) -> void:
 		if _elapsed_since_update < update_interval:
 			return
 		_elapsed_since_update = fmod(_elapsed_since_update, update_interval)
-	_trigger_capture(false)
+	_trigger_capture()
 
 
 func _physics_process(_delta: float) -> void:
@@ -454,6 +469,14 @@ static func _get_shared_vis_material() -> StandardMaterial3D:
 
 
 func _resize_result_arrays() -> void:
+	_discard_before = _request_id + 1
+	_sample = {}
+	_has_pending_gpu_blanket = false
+	last_is_colliding = false
+	last_collision_point = Vector3.ZERO
+	last_collision_normal = Vector3.ZERO
+	last_collision_color = Color.BLACK
+	last_distance = 0.0
 	var count := grid_size.x * grid_size.y
 	collision_points.resize(count)
 	collision_normals.resize(count)
@@ -461,6 +484,10 @@ func _resize_result_arrays() -> void:
 	collision_distances.resize(count)
 	collision_hits.resize(count)
 	collision_hits.fill(0)
+	collision_points.fill(Vector3.ZERO)
+	collision_normals.fill(Vector3.ZERO)
+	collision_colors.fill(Color.BLACK)
+	collision_distances.fill(0.0)
 	_arrays_initialized = true
 
 
@@ -587,8 +614,8 @@ func _update_viewport_and_projection() -> void:
 
 func _apply_enabled_state() -> void:
 	set_process(enabled)
-	if not enabled and _sub_viewport != null:
-		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	# Disabling stops new automatic captures. Allow any requested UPDATE_ONCE
+	# to finish so manual callers always receive their result.
 	if _compositor_effect != null:
 		_compositor_effect.enabled = true
 
@@ -686,21 +713,27 @@ static func _compute_ray_view_endpoints(
 
 #region Capture & Readback
 
-func _trigger_capture(priority: bool) -> void:
+func _trigger_capture() -> int:
+	_request_id += 1
+	var stamp := {
+		"id": _request_id,
+		"frame": Engine.get_process_frames(),
+		"usec": Time.get_ticks_usec(),
+		"origin": global_position,
+		"blanket_mode": collision_blanket_mode,
+		"edge_length": collision_blanket_max_edge_length,
+	}
 	if not _sync_camera_transform():
-		_apply_empty_results()
-		return
+		_apply_empty_results(stamp)
+		return stamp.id
 
 	if _use_rd_backend:
 		if _compositor_effect == null:
 			_attach_compositor_effect()
-		if priority:
-			_compositor_effect.request_priority_readback()
+		RenderingServer.call_on_render_thread(_compositor_effect.submit.bind(stamp))
 		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	else:
-		if _compat_readback_pending:
-			return
-		_compat_readback_pending = true
+		_compat_stamp = stamp
 		_compat_cam_transform = _camera_3d.global_transform
 		_compat_grid_size = grid_size
 		_compat_is_perspective = (projection_mode == ProjectionMode.PERSPECTIVE)
@@ -708,10 +741,14 @@ func _trigger_capture(priority: bool) -> void:
 		_compat_sensor_size = sensor_size
 		_compat_fov = fov
 		_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-		RenderingServer.frame_post_draw.connect(_on_compat_frame_post_draw, CONNECT_ONE_SHOT)
+		if not _compat_readback_pending:
+			_compat_readback_pending = true
+			RenderingServer.frame_post_draw.connect(_on_compat_frame_post_draw, CONNECT_ONE_SHOT)
+	return stamp.id
 
 
-func _apply_empty_results() -> void:
+func _apply_empty_results(stamp: Dictionary) -> void:
+	_has_pending_gpu_blanket = false
 	var count := grid_size.x * grid_size.y
 	if collision_points.size() != count:
 		_resize_result_arrays()
@@ -721,11 +758,14 @@ func _apply_empty_results() -> void:
 		collision_colors[i] = Color.BLACK
 		collision_distances[i] = 0.0
 		collision_hits[i] = 0
-	_finalize_grid_update()
+	_finalize_grid_update(stamp)
 
 
 func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dictionary) -> void:
 	if not is_inside_tree():
+		return
+	var stamp: Dictionary = layout.stamp
+	if stamp.id < _discard_before or stamp.id <= get_sample_id():
 		return
 	if active_grid != grid_size:
 		return # Discard stale frame from before grid_size changed.
@@ -747,7 +787,9 @@ func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dict
 	collision_distances = bytes.slice(off_dist, off_dist + n * 4).to_float32_array()
 	collision_hits = bytes.slice(off_hits, off_hits + n)
 
-	if layout["want_blanket"]:
+	if (layout["want_blanket"] and generate_collision_blanket
+			and stamp.blanket_mode == collision_blanket_mode
+			and stamp.edge_length == collision_blanket_max_edge_length):
 		var tri_count := mini(bytes.decode_u32(0), int(layout["max_tris"]))
 		var off_faces := int(layout["off_faces"]) * 4
 		if tri_count > 0:
@@ -768,14 +810,14 @@ func _on_rd_readback(bytes: PackedByteArray, active_grid: Vector2i, layout: Dict
 	else:
 		_has_pending_gpu_blanket = false
 
-	_finalize_grid_update()
+	_finalize_grid_update(stamp)
 
 
 func _on_compat_frame_post_draw() -> void:
 	_compat_readback_pending = false
 	if not is_inside_tree() or _sub_viewport == null:
 		return
-	if _compat_grid_size != grid_size:
+	if _compat_grid_size != grid_size or _compat_stamp.id < _discard_before or _compat_stamp.id <= get_sample_id():
 		return
 
 	var tex := _sub_viewport.get_texture()
@@ -845,7 +887,7 @@ func _on_compat_frame_post_draw() -> void:
 				collision_normals[idx] = Vector3.ZERO
 				collision_colors[idx] = Color.BLACK
 
-	_finalize_grid_update()
+	_finalize_grid_update(_compat_stamp)
 
 
 static func _unpack_24bit_split(hi: Color, lo: Color) -> float:
@@ -859,8 +901,12 @@ static func _unpack_24bit_split(hi: Color, lo: Color) -> float:
 	return float(scaled) / 16777215.0
 
 
-func _finalize_grid_update() -> void:
-	var center_idx := (grid_size.y >> 1) * grid_size.x + (grid_size.x >> 1)
+func _finalize_grid_update(stamp: Dictionary) -> void:
+	_sample = stamp
+	_sample["latency_ms"] = (Time.get_ticks_usec() - int(stamp.usec)) / 1000.0
+	_sample["latency_frames"] = Engine.get_process_frames() - int(stamp.frame)
+	var was_hit := last_is_colliding
+	var center_idx := get_center_ray_index()
 	if center_idx >= 0 and center_idx < collision_points.size():
 		last_is_colliding = collision_hits[center_idx] != 0
 		last_collision_point = collision_points[center_idx]
@@ -881,6 +927,11 @@ func _finalize_grid_update() -> void:
 		last_distance,
 		last_is_colliding
 	)
+	if was_hit != last_is_colliding:
+		if last_is_colliding:
+			hit_started.emit()
+		else:
+			hit_ended.emit()
 	grid_updated.emit()
 	_readback_completed.emit()
 
@@ -897,26 +948,114 @@ func cast() -> Array:
 		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
 	if not is_node_ready():
 		await ready
-	if not _sync_camera_transform():
-		_apply_empty_results()
-		return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
-
-	_trigger_capture(true)
-	await _readback_completed
+	# Older automatic readbacks must not satisfy a new manual request.
+	var requested := _trigger_capture()
+	while get_sample_id() < requested and requested >= _discard_before:
+		await _readback_completed
 	return [last_collision_point, last_collision_normal, last_collision_color, last_distance]
 
 
-## Triggers a sensor capture and awaits the full multi-ray grid result dictionary.
+## Requests a capture and returns an independent copy. See get_snapshot().
 func cast_all() -> Dictionary:
 	await cast()
+	return get_snapshot()
+
+
+## Sequence number of the most recent completed capture. Zero means no sample.
+## Requests coalesced in a single frame can leave gaps.
+func get_sample_id() -> int:
+	return _sample.get("id", 0)
+
+
+## Milliseconds since capture was requested, including GPU and delivery delay.
+## Returns -1 before the first sample or after resizing the grid.
+func get_sample_age_ms() -> float:
+	if _sample.is_empty():
+		return -1.0
+	return (Time.get_ticks_usec() - int(_sample.usec)) / 1000.0
+
+
+## Request-to-result delay, measured in process frames. -1 if unavailable.
+func get_latency_frames() -> int:
+	return _sample.get("latency_frames", -1)
+
+
+## Request-to-result delay in milliseconds, including the wait for rendering.
+func get_latency_ms() -> float:
+	return _sample.get("latency_ms", -1.0)
+
+
+## Sensor world position when the last capture was requested. Null before capture.
+func get_sample_origin() -> Variant:
+	return _sample.get("origin")
+
+
+## Independent snapshot of the latest grid. No new render. Usable while disabled.
+## Prefer the packed arrays directly in tight loops to avoid copying.
+func get_snapshot() -> Dictionary:
 	return {
-		"points": collision_points,
-		"normals": collision_normals,
-		"colors": collision_colors,
-		"distances": collision_distances,
-		"hits": collision_hits,
+		"points": collision_points.duplicate(),
+		"normals": collision_normals.duplicate(),
+		"colors": collision_colors.duplicate(),
+		"distances": collision_distances.duplicate(),
+		"hits": collision_hits.duplicate(),
 		"grid_size": grid_size,
+		"sample_id": get_sample_id(),
+		"origin": get_sample_origin(),
+		"latency_ms": get_latency_ms(),
+		"latency_frames": get_latency_frames(),
+		"capture_usec": _sample.get("usec", 0),
 	}
+
+
+## Center ray used by the legacy single-ray API. Even grids round down/right.
+func get_center_ray_index() -> int:
+	return get_ray_index(grid_size.x >> 1, grid_size.y >> 1)
+
+
+## Reads the last sample even while disabled. -1 selects the center.
+## Returns an empty dictionary for a miss, invalid index or missing sample.
+func get_hit(index: int = -1) -> Dictionary:
+	if index == -1:
+		index = get_center_ray_index()
+	if index < 0 or index >= collision_hits.size() or collision_hits[index] == 0:
+		return {}
+	return {
+		"index": index,
+		"cell": Vector2i(index % grid_size.x, index / grid_size.x),
+		"point": collision_points[index],
+		"normal": collision_normals[index],
+		"color": collision_colors[index],
+		"distance": collision_distances[index],
+		"sample_id": get_sample_id(),
+	}
+
+
+## Grid coordinates are zero-based. Out-of-bounds cells never wrap to another row.
+func get_hit_at(x: int, y: int) -> Dictionary:
+	if x < 0 or x >= grid_size.x or y < 0 or y >= grid_size.y:
+		return {}
+	return get_hit(get_ray_index(x, y))
+
+
+## Hit with the shortest ray distance. Empty if every ray missed.
+func get_closest_hit() -> Dictionary:
+	var index := get_closest_hit_index()
+	return get_hit(index) if index >= 0 else {}
+
+
+## Fraction of the last grid that hit, including manual samples.
+func get_hit_fraction() -> float:
+	return float(collision_hits.count(1)) / get_ray_count()
+
+
+## Indices of hit rays in row-major order. Optionally limit the ray distance.
+func get_hit_indices(max_distance: float = INF) -> PackedInt32Array:
+	var indices := PackedInt32Array()
+	for i in collision_hits.size():
+		if collision_hits[i] != 0 and collision_distances[i] <= max_distance:
+			indices.append(i)
+	return indices
 
 
 func get_collision_point() -> Variant:
@@ -1003,11 +1142,7 @@ func get_any_colliding() -> bool:
 func get_hit_count() -> int:
 	if not enabled:
 		return 0
-	var hits := 0
-	for h in collision_hits:
-		if h != 0:
-			hits += 1
-	return hits
+	return collision_hits.count(1)
 
 
 ## Returns the flat index of the closest colliding ray, or -1 if no ray is colliding.
@@ -1019,6 +1154,17 @@ func get_closest_hit_index() -> int:
 			best_dist = collision_distances[i]
 			best_idx = i
 	return best_idx
+
+
+## Casts a world-space segment against the active physics layer. Call during
+## _physics_process. Returns Godot's ray result only if this blanket is the
+## first surface. Use a dedicated layer or exclude the rider's RID.
+func intersect_blanket(from: Vector3, to: Vector3, exclude: Array[RID] = []) -> Dictionary:
+	if not is_inside_tree() or _blanket_body == null or _blanket_faces.is_empty():
+		return {}
+	var query := PhysicsRayQueryParameters3D.create(from, to, collision_blanket_layer, exclude)
+	var hit := get_world_3d().direct_space_state.intersect_ray(query)
+	return hit if hit.get("collider") == _blanket_body else {}
 
 
 ## Returns the generated stationary StaticBody3D when `generate_collision_blanket` is enabled.
@@ -1171,13 +1317,15 @@ func _apply_collision_blanket_update() -> void:
 		faces = built["faces"]
 		edges = built["edges"]
 
-	_blanket_faces = faces
-
-	# Keep StaticBody3D pinned at world identity and update faces only.
-	_blanket_body.global_transform = Transform3D.IDENTITY
-	_blanket_shape.set_faces(faces)
-	if not Engine.is_editor_hint() and faces.size() >= 3:
-		_wake_overlapping_bodies_if_changed(faces)
+	# Avoid rebuilding the physics acceleration structure for identical faces.
+	if faces != _blanket_faces:
+		_blanket_faces = faces
+		_blanket_body.global_transform = Transform3D.IDENTITY
+		_blanket_shape.set_faces(faces)
+		if faces.is_empty():
+			_last_blanket_checksum = NAN
+		elif not Engine.is_editor_hint():
+			_wake_overlapping_bodies_if_changed(faces)
 	collision_blanket_updated.emit(faces)
 
 	if want_wire:
