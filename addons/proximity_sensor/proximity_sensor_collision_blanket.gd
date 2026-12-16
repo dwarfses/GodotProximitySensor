@@ -45,6 +45,9 @@ static func build(
 	if gx < 1 or gy < 1 or points.size() < count or normals.size() < count or hits.size() < count:
 		return { "faces": faces, "edges": edges }
 
+	if hits.count(0) == hits.size():
+		return { "faces": faces, "edges": edges }
+
 	var ref_fallback := fallback_normal.normalized() if fallback_normal.length_squared() > 1e-6 else Vector3.UP
 	var max_edge_sq := max_edge_length * max_edge_length if max_edge_length > 0.0 else 0.0
 
@@ -237,6 +240,17 @@ static func _build_per_face_squares(
 	corner_count.resize(cw * ch)
 	corner_count.fill(0)
 
+	# The corner offsets are constant across an orthographic grid.
+	var half_size := base_cell_size * 0.5
+	var right := sensor_right * half_size
+	var up := sensor_up * half_size
+	var d00 := -right + up
+	var d10 := right + up
+	var d11 := right - up
+	var d01 := -right - up
+	var unit_normals := PackedVector3Array()
+	unit_normals.resize(gx * gy)
+
 	# Pass 1: Project each hitting face's 4 corners onto its tangent plane (P, N)
 	# and accumulate into the shared (gx+1) x (gy+1) corner grid.
 	for y in gy:
@@ -252,20 +266,22 @@ static func _build_per_face_squares(
 			else:
 				n = n.normalized()
 
+			unit_normals[idx] = n
 			var denom := ray_dir.dot(n)
 			var safe_denom := denom if absf(denom) >= 0.3 else (-0.3 if denom <= 0.0 else 0.3)
 
-			var cell_size := base_cell_size
-			if is_perspective and idx < distances.size():
-				# Convert radial distance to camera-axis depth for equal pixel spacing.
-				var offset := Vector2(x + 0.5 - gx * 0.5, y + 0.5 - gy * 0.5) * persp_cell_factor
-				cell_size = distances[idx] * persp_cell_factor / sqrt(1.0 + offset.length_squared())
-			var half_size := cell_size * 0.5
-
-			var d00 := -sensor_right * half_size + sensor_up * half_size # corner (x, y)
-			var d10 :=  sensor_right * half_size + sensor_up * half_size # corner (x+1, y)
-			var d11 :=  sensor_right * half_size - sensor_up * half_size # corner (x+1, y+1)
-			var d01 := -sensor_right * half_size - sensor_up * half_size # corner (x, y+1)
+			if is_perspective:
+				half_size = base_cell_size * 0.5
+				if idx < distances.size():
+					# Convert radial distance to camera-axis depth for equal pixel spacing.
+					var offset := Vector2(x + 0.5 - gx * 0.5, y + 0.5 - gy * 0.5) * persp_cell_factor
+					half_size = distances[idx] * persp_cell_factor / sqrt(1.0 + offset.length_squared()) * 0.5
+				right = sensor_right * half_size
+				up = sensor_up * half_size
+				d00 = -right + up
+				d10 = right + up
+				d11 = right - up
+				d01 = -right - up
 
 			var c00 := p + d00 - ray_dir * (d00.dot(n) / safe_denom)
 			var c10 := p + d10 - ray_dir * (d10.dot(n) / safe_denom)
@@ -283,8 +299,6 @@ static func _build_per_face_squares(
 			corner_tangent_sum[ci01] += c01; corner_center_sum[ci01] += p; corner_count[ci01] += 1
 
 	# Finalize shared corner positions with 0.5 Hermite curvature blend on interior corners.
-	var corner_sum := PackedVector3Array()
-	corner_sum.resize(cw * ch)
 	for ci in cw * ch:
 		var cnt := corner_count[ci]
 		if cnt > 0:
@@ -292,9 +306,9 @@ static func _build_per_face_squares(
 			var t_avg := corner_tangent_sum[ci] * inv
 			if cnt == 4:
 				var c_avg := corner_center_sum[ci] * inv
-				corner_sum[ci] = c_avg.lerp(t_avg, _PHONG_BLEND)
+				corner_tangent_sum[ci] = c_avg.lerp(t_avg, _PHONG_BLEND)
 			else:
-				corner_sum[ci] = t_avg
+				corner_tangent_sum[ci] = t_avg
 
 	# Pass 2: Emit each hitting square face fanned from exact center hit P to its 4 shared corners.
 	for y in gy:
@@ -304,16 +318,12 @@ static func _build_per_face_squares(
 			if hits[idx] == 0:
 				continue
 			var p := points[idx]
-			var n := normals[idx]
-			if n.length_squared() < 1e-6:
-				n = fallback
-			else:
-				n = n.normalized()
+			var n := unit_normals[idx]
 
-			var v00 := corner_sum[y * cw + x]
-			var v10 := corner_sum[y * cw + (x + 1)]
-			var v11 := corner_sum[(y + 1) * cw + (x + 1)]
-			var v01 := corner_sum[(y + 1) * cw + x]
+			var v00 := corner_tangent_sum[y * cw + x]
+			var v10 := corner_tangent_sum[y * cw + (x + 1)]
+			var v11 := corner_tangent_sum[(y + 1) * cw + (x + 1)]
+			var v01 := corner_tangent_sum[(y + 1) * cw + x]
 
 			var ok0 := _emit_triangle(p, v00, v10, n, max_edge_sq, faces)
 			var ok1 := _emit_triangle(p, v10, v11, n, max_edge_sq, faces)

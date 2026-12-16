@@ -245,6 +245,18 @@ For live checks, open the project in Godot. Run `tests/sensor_checks.tscn` with 
 
 With a command-line build, run `godot --path . res://tests/sensor_checks.tscn -- --slow` to cap the ball demo at 4 FPS. Use `--native` instead to keep full resolution on Android Forward+. Optional `--screenshots` saves the demo views in the project root when writable.
 
+### Measuring performance
+
+Run the same workload before and after changes using Godot 4.8 and a display.
+
+```sh
+godot --disable-vsync --resolution 400x300 --rendering-method gl_compatibility --script tests/sensor_benchmark.gd
+```
+
+Substitute `forward_plus` or `mobile` to compare renderers. The benchmark uses a 64×64 grid and reports the mean of 30 iterations. Debug mesh and blanket timings isolate CPU updates. Cast timings include rendering and readback.
+
+The sensor keeps one previous set of inputs for active caches. This costs extra memory on large grids. It still renders every requested capture. Compatibility can reuse the decoded grid when image bytes, projection, pose and public sample arrays match. Unchanged debug meshes and CPU collision blankets can reuse their geometry. Capture and blanket signals still fire.
+
 ## Inspector Reference
 
 ### Core

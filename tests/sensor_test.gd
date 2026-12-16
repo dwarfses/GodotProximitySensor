@@ -105,4 +105,46 @@ func check_rendered_plane(sensor: ProximitySensor) -> void:
 		check(grid.hits.count(1) == 9, "all nine rays hit plane")
 		check(absf(sensor.last_distance - 1.0) < 0.01, "plane one meter below sensor")
 		check(sensor.last_collision_normal.dot(Vector3.UP) > 0.98, "plane normal")
+	await check_repeated_samples(sensor)
 	plane.free()
+
+
+func check_repeated_samples(sensor: ProximitySensor) -> void:
+	# A partial 8x8 workgroup on both axes exercises the shared corner borders.
+	sensor.grid_size = Vector2i(9, 13)
+	sensor.projection_mode = ProximitySensor.ProjectionMode.ORTHOGONAL
+	sensor.collision_blanket_mode = ProximitySensor.CollisionBlanketMode.PER_FACE
+	sensor.Visualize = ProximitySensor.VISUALIZE_ALWAYS
+	var sample := await sensor.cast_all()
+	var index := sensor.get_center_ray_index()
+	var hit_point: Vector3 = sample.points[index]
+	var before := sensor._vis_hit_spheres_mmi.multimesh.get_instance_transform(index)
+	sensor.collision_points[index] += Vector3.UP
+	sensor.collision_hits[0] = 0
+	sensor._update_visualization()
+	var moved := sensor._vis_hit_spheres_mmi.multimesh.get_instance_transform(index)
+	check(moved != before, "single changed hit moves the debug pointer")
+	await sensor.cast()
+	check(sensor.get_sample_id() > sample.sample_id, "identical capture advances sample id")
+	check(sensor.collision_hits[0] == 1 and sensor.collision_points[index] == hit_point,
+		"fresh capture restores edited public arrays")
+	check(sensor._vis_hit_spheres_mmi.multimesh.get_instance_transform(index) == before,
+		"fresh capture restores the debug pointer")
+	for i in 3:
+		await physics_frame
+	var faces := sensor.get_collision_blanket_faces()
+	check(faces.size() == 12 * sensor.get_ray_count(), "partial workgroups emit all triangles")
+	var corners := {}
+	for i in range(0, faces.size(), 3):
+		corners[faces[i + 1]] = true
+		corners[faces[i + 2]] = true
+	check(corners.size() == 10 * 14, "adjacent tiles share exact corners across workgroups")
+	sensor.collision_blanket_max_edge_length = 0.001
+	for i in 3:
+		await physics_frame
+	check(sensor.get_collision_blanket_faces().is_empty(), "new edge cutoff invalidates cached faces")
+	sensor.collision_blanket_max_edge_length = 0.0
+	sensor.Visualize = ProximitySensor.VISUALIZE_DISABLED
+	for i in 3:
+		await physics_frame
+	check(sensor.get_collision_blanket_faces().size() == faces.size(), "rebuild after restoring cutoff")

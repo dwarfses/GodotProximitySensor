@@ -281,6 +281,9 @@ vec3 avg_normal4(vec3 n0, vec3 n1, vec3 n2, vec3 n3, vec3 fallback) {
 	return l2 > 1e-6 ? s * inversesqrt(l2) : fallback;
 }
 
+// An 8x8 workgroup touches at most 9x9 distinct corners.
+shared vec3 corners[81];
+
 // Computes the exact shared corner (cx, cy) for PER_FACE connected square tiles by averaging
 // the tangent-plane projections of all up to 4 neighboring hitting tiles touching (cx, cy).
 vec3 compute_shared_corner(int cx, int cy, int gx, int gy, vec3 s_right, vec3 s_up, vec3 ray_dir, vec3 fallback, bool is_persp) {
@@ -357,6 +360,16 @@ void main() {
 	vec3 fallback = -ray_dir;
 
 	if (per_face) {
+		// All lanes participate, including padded lanes along the grid boundary.
+		// Keep the projection and summation order identical at workgroup seams.
+		ivec2 base = ivec2(gl_WorkGroupID.xy) * 8;
+		int width = min(gx - base.x, 8) + 1;
+		int height = min(gy - base.y, 8) + 1;
+		for (int i = int(gl_LocalInvocationIndex); i < width * height; i += 64) {
+			corners[i] = compute_shared_corner(base.x + i % width, base.y + i / width,
+				gx, gy, s_right, s_up, ray_dir, fallback, is_persp);
+		}
+		barrier();
 		if (x >= gx || y >= gy) {
 			return;
 		}
@@ -369,10 +382,11 @@ void main() {
 		float nl2 = dot(n, n);
 		n = nl2 > 1e-6 ? n * inversesqrt(nl2) : fallback;
 
-		vec3 v00 = compute_shared_corner(x,     y,     gx, gy, s_right, s_up, ray_dir, fallback, is_persp);
-		vec3 v10 = compute_shared_corner(x + 1, y,     gx, gy, s_right, s_up, ray_dir, fallback, is_persp);
-		vec3 v11 = compute_shared_corner(x + 1, y + 1, gx, gy, s_right, s_up, ray_dir, fallback, is_persp);
-		vec3 v01 = compute_shared_corner(x,     y + 1, gx, gy, s_right, s_up, ray_dir, fallback, is_persp);
+		int corner = int(gl_LocalInvocationID.y) * width + int(gl_LocalInvocationID.x);
+		vec3 v00 = corners[corner];
+		vec3 v10 = corners[corner + 1];
+		vec3 v11 = corners[corner + width + 1];
+		vec3 v01 = corners[corner + width];
 
 		bool ok0 = emit_triangle(p, v00, v10, n, max_edge_sq);
 		bool ok1 = emit_triangle(p, v10, v11, n, max_edge_sq);
@@ -572,12 +586,13 @@ static func _free_rd_resources(rd: RenderingDevice, buf: RID, ubo: RID, release_
 static func _compute_buffer_layout(active_grid: Vector2i, want_blanket: bool, want_edges: bool, per_face: bool) -> Dictionary:
 	var n := active_grid.x * active_grid.y
 	var hits_words := (n + 3) >> 2
-	var off_pts := _HEADER_WORDS
+	# Contiguous atomic counters and hit words need only one clear.
+	var off_hits := _HEADER_WORDS
+	var off_pts := off_hits + hits_words
 	var off_nrm := off_pts + 3 * n
 	var off_col := off_nrm + 3 * n
 	var off_dist := off_col + 4 * n
-	var off_hits := off_dist + n
-	var off_faces := off_hits + hits_words
+	var off_faces := off_dist + n
 	# PER_VERTEX emits one fan per 2x2 cell. PER_FACE emits a fan per hit,
 	# but only the outside four edges are included in its wireframe.
 	var cells := n if per_face else (active_grid.x - 1) * (active_grid.y - 1)
@@ -632,13 +647,16 @@ func _ensure_resources_on_render_thread(required_bytes: int) -> bool:
 
 	if not _params_ubo.is_valid():
 		_params_ubo = _rd.uniform_buffer_create(_UBO_SIZE, _ubo_bytes)
+		_u_params.clear_ids()
+		_u_params.add_id(_params_ubo)
 
 	if not _out_buffer.is_valid() or _out_buffer_bytes != required_bytes:
 		if _out_buffer.is_valid():
 			_rd.free_rid(_out_buffer)
-		var init_bytes := PackedByteArray()
-		init_bytes.resize(required_bytes)
-		_out_buffer = _rd.storage_buffer_create(required_bytes, init_bytes)
+		# Each dispatch clears counters and overwrites all active entries.
+		_out_buffer = _rd.storage_buffer_create(required_bytes)
+		_u_out.clear_ids()
+		_u_out.add_id(_out_buffer)
 		_out_buffer_bytes = required_bytes
 
 	return (
@@ -753,14 +771,11 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 
 	_rd.buffer_update(_params_ubo, 0, _UBO_SIZE, _ubo_bytes)
 	# Clear atomic counters header (16 bytes) and hit bytes region before Pass 1.
-	_rd.buffer_clear(_out_buffer, 0, _HEADER_WORDS * 4)
-	_rd.buffer_clear(_out_buffer, int(layout["off_hits"]) * 4, int(layout["hits_words"]) * 4)
+	_rd.buffer_clear(_out_buffer, 0, int(layout["off_pts"]) * 4)
 
 	_u_depth.clear_ids(); _u_depth.add_id(_shared_sampler); _u_depth.add_id(depth_tex)
 	_u_color.clear_ids(); _u_color.add_id(_shared_sampler); _u_color.add_id(color_tex)
 	_u_nr.clear_ids(); _u_nr.add_id(_shared_sampler); _u_nr.add_id(nr_tex)
-	_u_out.clear_ids(); _u_out.add_id(_out_buffer)
-	_u_params.clear_ids(); _u_params.add_id(_params_ubo)
 
 	var ray_set := UniformSetCacheRD.get_cache(_shared_ray_shader, 0, _ray_uniforms)
 	if not ray_set.is_valid():
@@ -777,7 +792,7 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	_rd.compute_list_dispatch(cl, groups_x, groups_y, 1)
 
 	# Pass 2: Build Collision Blanket triangles (and optional wireframe edges) directly on GPU
-	if want_blanket:
+	if layout.max_tris > 0:
 		var blanket_set := UniformSetCacheRD.get_cache(_shared_blanket_shader, 0, _blanket_uniforms)
 		if blanket_set.is_valid():
 			_rd.compute_list_add_barrier(cl)

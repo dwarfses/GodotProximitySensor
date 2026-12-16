@@ -83,6 +83,7 @@ static var _shared_environment: Environment
 static var _shared_vis_material: StandardMaterial3D
 static var _shared_cone_outline_shader: Shader
 static var _shared_compat_quad: QuadMesh
+static var _normal_channels := PackedFloat32Array()
 
 @export var enabled: bool = true:
 	set(value):
@@ -311,6 +312,8 @@ var collision_hits: PackedByteArray = PackedByteArray()
 var _request_id := 0
 var _sample: Dictionary = {}
 var _compat_stamp: Dictionary = {}
+var _compat_image_key: Array = []
+var _compat_decoded: Array = []
 var _discard_before := 0
 var _arrays_initialized: bool = false
 var _sub_viewport: SubViewport
@@ -342,6 +345,14 @@ var _vis_pointer_outline_mat: StandardMaterial3D
 var _vis_cone_mat: StandardMaterial3D
 var _vis_cone_outline_mat: ShaderMaterial
 var _is_vis: bool = false
+# Rays and endpoints are in camera space. Only the pointers depend on the pose.
+var _vis_geometry: Array = []
+var _vis_colors: Array = []
+var _vis_pointers: Array = []
+var _vis_hits := PackedByteArray()
+var _vis_points := PackedVector3Array()
+var _vis_normals := PackedVector3Array()
+var _vis_samples := PackedColorArray()
 
 # Dynamic post-physics Collision Blanket resources (stationary world-space StaticBody3D)
 var _blanket_body: StaticBody3D
@@ -353,6 +364,9 @@ var _pending_gpu_edges: PackedVector3Array = PackedVector3Array()
 var _has_pending_gpu_blanket: bool = false
 var _collision_blanket_dirty: bool = false
 var _collision_blanket_update_queued: bool = false
+var _cpu_blanket_inputs: Array = []
+var _cpu_blanket_faces := PackedVector3Array()
+var _wire_edges := PackedVector3Array()
 var _last_blanket_checksum: float = NAN
 var _wake_box: BoxShape3D
 var _wake_query: PhysicsShapeQueryParameters3D
@@ -454,6 +468,10 @@ static func _get_shared_vis_material() -> StandardMaterial3D:
 
 
 func _resize_result_arrays() -> void:
+	_compat_image_key.clear()
+	_compat_decoded.clear()
+	_cpu_blanket_inputs.clear()
+	_cpu_blanket_faces.clear()
 	_discard_before = _request_id + 1
 	_sample = {}
 	_has_pending_gpu_blanket = false
@@ -504,7 +522,7 @@ func _setup_subviewport_and_camera() -> void:
 	_sub_viewport.positional_shadow_atlas_quad_3 = Viewport.SHADOW_ATLAS_QUADRANT_SUBDIV_DISABLED
 	_sub_viewport.use_occlusion_culling = true
 	# Use linear RGBA16F on Forward+/Mobile (avoids Mobile's 10-bit 0.5x luminance scaling);
-	# use standard RGBA8 on Compatibility for exact 18-bit error-tolerant channel packing.
+	# use standard RGBA8 on Compatibility for exact 24-bit error-tolerant channel packing.
 	_sub_viewport.use_hdr_2d = _use_rd_backend
 	_sub_viewport.debug_draw = Viewport.DEBUG_DRAW_UNSHADED if unshaded_capture else Viewport.DEBUG_DRAW_DISABLED
 	add_child(_sub_viewport, false, Node.INTERNAL_MODE_BACK)
@@ -535,6 +553,11 @@ func _setup_compat_overlay() -> void:
 	if _shared_compat_quad == null:
 		_shared_compat_quad = QuadMesh.new()
 		_shared_compat_quad.size = Vector2.ONE
+		# Match Image.get_pixel's float32 conversion before decoding each normal.
+		_normal_channels.resize(256)
+		for i in 256:
+			var channel := Color8(i, 0, 0).r
+			_normal_channels[i] = clampf((channel * 255.0 - 128.0) / 127.0, -1.0, 1.0)
 
 	_overlay_material = ShaderMaterial.new()
 	_overlay_material.shader = _OVERLAY_SHADER
@@ -782,18 +805,58 @@ func _on_compat_frame_post_draw() -> void:
 	var ray_dir_fallback := (-cam_xf.basis.z).normalized()
 	var depth_range := maxf(far_z - _CAMERA_NEAR, 1e-6)
 
+	# Read each 3x3 tile directly. Its first row stores depth, normal and
+	# albedo. The second row starts with the hit flag and remaining depth.
+	var stride := 4 if img.get_format() == Image.FORMAT_RGBA8 else 3
+	var packed := img.get_format() == Image.FORMAT_RGBA8 or img.get_format() == Image.FORMAT_RGB8
+	var pixels := img.get_data() if packed else PackedByteArray()
+	var row_bytes := img.get_width() * stride
 	var pitch := _ray_pitch(grid_size, perspective, _compat_stamp.span, _compat_stamp.angle, far_z)
+	# A fresh readback is still required for animated shaders. Reuse decoding
+	# only if all bytes, projection inputs and public results are unchanged.
+	var cacheable := packed and gx * gy >= 64
+	var key: Array = []
+	if cacheable:
+		key = [cam_xf, far_z, pitch, perspective, stride, pixels]
+		if key == _compat_image_key and _compat_decoded == [
+				collision_hits, collision_points, collision_normals, collision_colors, collision_distances]:
+			_finalize_grid_update(_compat_stamp)
+			return
+
 	for ry in gy:
 		var py := ry * _TILE_SIZE
+		var row := py * row_bytes
 		var vy := (gy * 0.5 - ry - 0.5) * pitch
 		for rx in gx:
 			var px := rx * _TILE_SIZE
 			var idx := ry * gx + rx
 			var end_v := Vector3((rx + 0.5 - gx * 0.5) * pitch, vy, -far_z)
-			if img.get_pixel(px, py + 1).r > 0.5:
-				var depth := _unpack_24bit_split(img.get_pixel(px, py), img.get_pixel(px + 1, py + 1))
-				var p_normal := img.get_pixel(px + 1, py)
-				var p_color := img.get_pixel(px + 2, py)
+			var hi := row + px * stride
+			var hit := pixels[hi + row_bytes] >= 128 if packed else img.get_pixel(px, py + 1).r > 0.5
+			if hit:
+				var depth: float
+				var raw_n: Vector3
+				var color: Color
+				if packed:
+					var lo := hi + row_bytes + stride
+					# Each channel holds a nibble in the upper four bits.
+					var scaled := ((pixels[hi] >> 4) << 20) | ((pixels[hi + 1] >> 4) << 16) | ((pixels[hi + 2] >> 4) << 12)
+					scaled |= ((pixels[lo] >> 4) << 8) | ((pixels[lo + 1] >> 4) << 4) | (pixels[lo + 2] >> 4)
+					depth = float(scaled) / 16777215.0
+					var n := hi + stride
+					raw_n = Vector3(_normal_channels[pixels[n]], _normal_channels[pixels[n + 1]], _normal_channels[pixels[n + 2]])
+					var c := n + stride
+					color = Color8(pixels[c], pixels[c + 1], pixels[c + 2])
+				else:
+					depth = _unpack_24bit_split(img.get_pixel(px, py), img.get_pixel(px + 1, py + 1))
+					var normal := img.get_pixel(px + 1, py)
+					raw_n = Vector3(
+						clampf((normal.r * 255.0 - 128.0) / 127.0, -1.0, 1.0),
+						clampf((normal.g * 255.0 - 128.0) / 127.0, -1.0, 1.0),
+						clampf((normal.b * 255.0 - 128.0) / 127.0, -1.0, 1.0)
+					)
+					color = img.get_pixel(px + 2, py)
+					color.a = 1.0
 				# The overlay encodes near as 1 and far as 0 on both depth conventions.
 				var linear_z := far_z - depth * depth_range
 				var view_pos: Vector3
@@ -809,19 +872,19 @@ func _on_compat_frame_post_draw() -> void:
 				collision_points[idx] = cam_xf * view_pos
 				collision_distances[idx] = dist
 				collision_hits[idx] = 1
-				var raw_n := Vector3(
-					clampf((p_normal.r * 255.0 - 128.0) / 127.0, -1.0, 1.0),
-					clampf((p_normal.g * 255.0 - 128.0) / 127.0, -1.0, 1.0),
-					clampf((p_normal.b * 255.0 - 128.0) / 127.0, -1.0, 1.0)
-				)
 				collision_normals[idx] = raw_n.normalized() if raw_n.length_squared() > 1e-6 else -ray_dir_fallback
-				collision_colors[idx] = Color(p_color.r, p_color.g, p_color.b, 1.0)
+				collision_colors[idx] = color
 			else:
 				collision_points[idx] = cam_xf * end_v
 				collision_distances[idx] = end_v.length() if perspective else maxf(far_z - _CAMERA_NEAR, 0.0)
 				collision_hits[idx] = 0
 				collision_normals[idx] = Vector3.ZERO
 				collision_colors[idx] = Color.BLACK
+
+	if cacheable:
+		_compat_image_key = key
+		_compat_decoded = [collision_hits.duplicate(), collision_points.duplicate(),
+			collision_normals.duplicate(), collision_colors.duplicate(), collision_distances.duplicate()]
 
 	_finalize_grid_update(_compat_stamp)
 
@@ -1123,6 +1186,8 @@ func _refresh_collision_blanket_state() -> void:
 			_setup_collision_blanket_body()
 	else:
 		_teardown_collision_blanket_body()
+		_cpu_blanket_inputs.clear()
+		_cpu_blanket_faces.clear()
 
 	var want_wire := generate_collision_blanket and show_collision_blanket and _should_visualize()
 	if want_wire:
@@ -1208,6 +1273,8 @@ func _teardown_collision_blanket_wireframe() -> void:
 		_vis_blanket_wire_mi.queue_free()
 	_vis_blanket_wire_mi = null
 	_vis_blanket_wire_mesh = null
+	_wire_edges = PackedVector3Array()
+	_cpu_blanket_inputs.clear()
 	_vis_blanket_wire_mat = null
 
 
@@ -1220,7 +1287,10 @@ func _apply_collision_blanket_update() -> void:
 	var faces: PackedVector3Array
 	var edges: PackedVector3Array
 	if _use_rd_backend and _has_pending_gpu_blanket:
-		# Zero-loop path: triangles & edges were already built and compacted on the GPU!
+		if not _cpu_blanket_inputs.is_empty():
+			_cpu_blanket_inputs.clear()
+			_cpu_blanket_faces.clear()
+		# Triangles and edges have already been generated on the GPU.
 		faces = _pending_gpu_faces
 		edges = _pending_gpu_edges
 	else:
@@ -1229,23 +1299,27 @@ func _apply_collision_blanket_update() -> void:
 		var base_cell_size := float(_sample.get("span", sensor_size)) / dominant_grid
 		var camera: Transform3D = _sample.get("camera", Transform3D.IDENTITY)
 		var is_persp: bool = _sample.get("perspective", false)
-		var built := ProximitySensorCollisionBlanket.build(
-			grid_size,
-			collision_points,
-			collision_normals,
-			collision_hits,
-			camera.basis.z,
-			collision_blanket_mode,
-			collision_blanket_max_edge_length,
-			want_wire,
-			camera.basis,
-			base_cell_size,
-			is_persp,
-			collision_distances,
-			_sample.get("angle", fov)
-		)
-		faces = built["faces"]
-		edges = built["edges"]
+		var angle: float = _sample.get("angle", fov)
+		# Compare actual inputs, never a hash or just the sensor transform.
+		# A stationary sensor can still be sampling animated terrain.
+		var settings := [grid_size, camera.basis, collision_blanket_mode,
+			collision_blanket_max_edge_length, want_wire, base_cell_size, is_persp, angle]
+		var inputs := [settings, collision_hits, collision_points, collision_normals, collision_distances]
+		if inputs == _cpu_blanket_inputs:
+			faces = _cpu_blanket_faces.duplicate()
+			edges = _wire_edges
+		else:
+			var built := ProximitySensorCollisionBlanket.build(
+				grid_size, collision_points, collision_normals, collision_hits,
+				camera.basis.z, collision_blanket_mode, collision_blanket_max_edge_length,
+				want_wire, camera.basis, base_cell_size, is_persp, collision_distances, angle
+			)
+			faces = built["faces"]
+			edges = built["edges"]
+			# Public packed arrays and the faces sent to listeners are mutable.
+			_cpu_blanket_inputs = [settings, collision_hits.duplicate(), collision_points.duplicate(),
+				collision_normals.duplicate(), collision_distances.duplicate()]
+			_cpu_blanket_faces = faces.duplicate()
 
 	# Avoid rebuilding the physics acceleration structure for identical faces.
 	if faces != _blanket_faces:
@@ -1256,7 +1330,8 @@ func _apply_collision_blanket_update() -> void:
 			_last_blanket_checksum = NAN
 		elif not Engine.is_editor_hint():
 			_wake_overlapping_bodies_if_changed(faces)
-	if want_wire:
+	if want_wire and edges != _wire_edges:
+		_wire_edges = edges
 		_vis_blanket_wire_mi.global_transform = Transform3D.IDENTITY
 		_vis_blanket_wire_mesh.clear_surfaces()
 		if edges.size() >= 2:
@@ -1358,6 +1433,7 @@ func _disable_visualization() -> void:
 	_vis_pointer_outline_mat = null
 	_vis_cone_mat = null
 	_vis_cone_outline_mat = null
+	_reset_visualization_cache()
 	_is_vis = false
 
 
@@ -1451,10 +1527,21 @@ func _make_vis_multimesh(mesh_res: Mesh, mat: Material) -> MultiMeshInstance3D:
 	return mmi
 
 
+func _reset_visualization_cache() -> void:
+	_vis_geometry.clear()
+	_vis_colors.clear()
+	_vis_pointers.clear()
+	_vis_hits.clear()
+	_vis_points.clear()
+	_vis_normals.clear()
+	_vis_samples.clear()
+
+
 func _resize_visualization_multimeshes() -> void:
 	if not _is_vis:
 		return
 	var count := grid_size.x * grid_size.y
+	_reset_visualization_cache()
 	_vis_rays_mmi.multimesh.instance_count = count
 	_vis_endpoints_mmi.multimesh.instance_count = count * 2
 	_vis_hit_spheres_mmi.multimesh.instance_count = count
@@ -1539,63 +1626,84 @@ func _update_visualization() -> void:
 	var arrow_bodies_mm := _vis_arrow_bodies_mmi.multimesh
 	var arrow_heads_mm := _vis_arrow_heads_mmi.multimesh
 
-	var zero_xf := Transform3D(Basis.from_scale(Vector3.ZERO), Vector3.ZERO)
-	var has_results := collision_points.size() == count
-
 	var pitch := _ray_pitch(grid_size, is_persp, sensor_size, fov, cam_far)
-	for ry in gy:
-		var vy := (gy * 0.5 - ry - 0.5) * pitch
-		for rx in gx:
-			var idx := ry * gx + rx
-			var vx := (rx + 0.5 - gx * 0.5) * pitch
-			var start_local := Vector3.ZERO if is_persp else Vector3(vx, vy, -_CAMERA_NEAR)
-			var end_local := Vector3(vx, vy, -cam_far)
-			var hit := has_results and collision_hits[idx] != 0
+	var geometry := [grid_size, is_persp, pitch, cam_far]
+	var colors := [ray_color, ray_hit_color]
+	var pointers := [show_normal_arrows, pointer_use_hit_color, pointer_color, s, cam_inv_xf]
+	var rebuild := geometry != _vis_geometry
+	var recolor := colors != _vis_colors
+	var refresh := rebuild or pointers != _vis_pointers
+	var same_hits := not rebuild and _vis_hits == collision_hits
+	var have_arrows := show_normal_arrows and (count == 1 or collision_hits.count(0) != count)
+	var same_samples := not have_arrows or (_vis_points == collision_points
+			and _vis_normals == collision_normals
+			and (not pointer_use_hit_color or _vis_samples == collision_colors))
+	if same_hits and same_samples and not refresh and not recolor:
+		return
+
+	var zero_xf := Transform3D(Basis.from_scale(Vector3.ZERO), Vector3.ZERO)
+	for idx in count:
+		var hit := collision_hits[idx] != 0
+		var changed := rebuild or (not same_hits and _vis_hits[idx] != collision_hits[idx])
+		if rebuild:
+			var vx := (idx % gx + 0.5 - gx * 0.5) * pitch
+			var vy := (gy * 0.5 - (idx / gx) - 0.5) * pitch
+			var start := Vector3.ZERO if is_persp else Vector3(vx, vy, -_CAMERA_NEAR)
+			var end := Vector3(vx, vy, -cam_far)
+			var ray := start - end
+			var basis := _basis_align_y(ray).scaled_local(Vector3(1.0, maxf(ray.length(), 0.0001), 1.0))
+			rays_mm.set_instance_transform(idx, Transform3D(basis, (start + end) * 0.5))
+			endpoints_mm.set_instance_transform(idx * 2, Transform3D(Basis.IDENTITY, start))
+			endpoints_mm.set_instance_transform(idx * 2 + 1, Transform3D(Basis.IDENTITY, end))
+		if recolor or changed:
 			var col := ray_hit_color if hit else ray_color
-
-			# Ray cylinder from start_local to end_local (CylinderMesh top is +Y -> start_local, bottom is -Y -> end_local).
-			var ray_vec := start_local - end_local
-			var ray_len := maxf(ray_vec.length(), 0.0001)
-			var ray_basis := _basis_align_y(ray_vec).scaled_local(Vector3(1.0, ray_len, 1.0))
-			var ray_mid := (start_local + end_local) * 0.5
-			rays_mm.set_instance_transform(idx, Transform3D(ray_basis, ray_mid))
 			rays_mm.set_instance_color(idx, col)
-
-			# Start and end spheres.
-			endpoints_mm.set_instance_transform(idx * 2, Transform3D(Basis.IDENTITY, start_local))
 			endpoints_mm.set_instance_color(idx * 2, col)
-			endpoints_mm.set_instance_transform(idx * 2 + 1, Transform3D(Basis.IDENTITY, end_local))
 			endpoints_mm.set_instance_color(idx * 2 + 1, col)
 
-			# Normal arrow (only shown on hit for multi-ray grids; for 1x1 also shown at ray tip like original).
-			var draw_arrow := show_normal_arrows and (hit or count == 1)
-			if draw_arrow:
-				var hit_local := (cam_inv_xf * collision_points[idx]) if (has_results and hit) else end_local
-				var arrow_dir_local: Vector3
-				if hit and has_results and collision_normals[idx].length_squared() > 1e-6:
-					arrow_dir_local = (cam_inv_basis * collision_normals[idx]).normalized()
-				else:
-					arrow_dir_local = (end_local - start_local).normalized()
-
-				var ptr_col := collision_colors[idx] if (pointer_use_hit_color and hit and has_results) else pointer_color
-				var arrow_basis := _basis_align_y(arrow_dir_local)
-				hit_spheres_mm.set_instance_transform(idx, Transform3D(Basis.IDENTITY, hit_local))
-				hit_spheres_mm.set_instance_color(idx, ptr_col)
-
-				arrow_bodies_mm.set_instance_transform(
-					idx,
-					Transform3D(arrow_basis, hit_local + arrow_dir_local * (arrow_body_len * 0.5))
-				)
-				arrow_bodies_mm.set_instance_color(idx, ptr_col)
-
-				arrow_heads_mm.set_instance_transform(
-					idx,
-					Transform3D(arrow_basis, hit_local + arrow_dir_local * head_dist)
-				)
-				arrow_heads_mm.set_instance_color(idx, ptr_col)
-			else:
+		if not show_normal_arrows or (not hit and count > 1):
+			if refresh or changed:
 				hit_spheres_mm.set_instance_transform(idx, zero_xf)
 				arrow_bodies_mm.set_instance_transform(idx, zero_xf)
 				arrow_heads_mm.set_instance_transform(idx, zero_xf)
+			continue
+
+		if not refresh and not changed:
+			if not hit or same_samples:
+				continue
+			if (_vis_points[idx] == collision_points[idx] and _vis_normals[idx] == collision_normals[idx]
+					and (not pointer_use_hit_color or _vis_samples[idx] == collision_colors[idx])):
+				continue
+		# A single missed ray still has a pointer at its far endpoint.
+		var pos := cam_inv_xf * collision_points[idx] if hit else Vector3(0, 0, -cam_far)
+		var dir: Vector3
+		if hit and collision_normals[idx].length_squared() > 1e-6:
+			dir = (cam_inv_basis * collision_normals[idx]).normalized()
+		elif is_persp:
+			var x := (idx % gx + 0.5 - gx * 0.5) * pitch
+			var y := (gy * 0.5 - (idx / gx) - 0.5) * pitch
+			dir = Vector3(x, y, -cam_far).normalized()
+		else:
+			dir = Vector3(0, 0, -cam_far + _CAMERA_NEAR).normalized()
+		var ptr_col := collision_colors[idx] if pointer_use_hit_color and hit else pointer_color
+		var arrow_basis := _basis_align_y(dir)
+		hit_spheres_mm.set_instance_transform(idx, Transform3D(Basis.IDENTITY, pos))
+		hit_spheres_mm.set_instance_color(idx, ptr_col)
+		arrow_bodies_mm.set_instance_transform(idx, Transform3D(arrow_basis, pos + dir * (arrow_body_len * 0.5)))
+		arrow_bodies_mm.set_instance_color(idx, ptr_col)
+		arrow_heads_mm.set_instance_transform(idx, Transform3D(arrow_basis, pos + dir * head_dist))
+		arrow_heads_mm.set_instance_color(idx, ptr_col)
+
+	_vis_geometry = geometry
+	_vis_colors = colors
+	_vis_pointers = pointers
+	if not same_hits:
+		_vis_hits = collision_hits.duplicate()
+	# Compatibility updates its packed arrays in place, so keep independent copies.
+	if have_arrows and (refresh or not same_samples):
+		_vis_points = collision_points.duplicate()
+		_vis_normals = collision_normals.duplicate()
+		if pointer_use_hit_color:
+			_vis_samples = collision_colors.duplicate()
 
 #endregion
